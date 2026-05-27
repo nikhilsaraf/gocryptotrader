@@ -11,6 +11,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/backtester/eventhandlers/strategies/dollarcostaverage"
 	"github.com/thrasher-corp/gocryptotrader/backtester/eventhandlers/strategies/rsi"
 	"github.com/thrasher-corp/gocryptotrader/backtester/eventhandlers/strategies/rsi8020"
+	"github.com/thrasher-corp/gocryptotrader/backtester/eventhandlers/strategies/sharpetilt"
 	"github.com/thrasher-corp/gocryptotrader/backtester/eventhandlers/strategies/top2bottom2"
 	"github.com/thrasher-corp/gocryptotrader/common"
 )
@@ -90,6 +91,7 @@ var (
 		new(dollarcostaverage.Strategy),
 		new(rsi.Strategy),
 		new(rsi8020.Strategy),
+		new(sharpetilt.Strategy),
 		new(top2bottom2.Strategy),
 		new(binancecashandcarry.Strategy),
 	}
