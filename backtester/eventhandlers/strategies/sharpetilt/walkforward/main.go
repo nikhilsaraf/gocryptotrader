@@ -145,6 +145,10 @@ func main() {
 	oos := arg == "oos"
 	oosLabel := "q1"
 	scoreStart, scoreEnd := "2025-04-01", "2025-06-30"
+	if arg == "universe" {
+		// universe tests span Q4-2024 + Q1-2025 (both cached).
+		dataStart, dataEnd = "2024-10-01", "2025-07-01"
+	}
 	if oos {
 		if len(os.Args) > 2 {
 			oosLabel = os.Args[2]
@@ -175,6 +179,11 @@ func main() {
 		fmt.Println("loadCloses:", err)
 		os.Exit(1)
 	}
+	if arg == "universe" {
+		runUniverseMode(full)
+		return
+	}
+
 	simS, simE := d(scoreStart), d(scoreEnd)
 	scoreS, scoreE = simS, simE
 	buildMatrix(full, simS, simE)
@@ -792,6 +801,220 @@ func mat(r, c int) [][]float64 {
 		m[i] = make([]float64, c)
 	}
 	return m
+}
+
+// defaultTestBands is the OOS-validated production config: equal-weighted
+// RSI/SMA/EMA mean-reversion at the 3-day window with strict z (recomputed for
+// the current window's matrix).
+func defaultTestBands() []sigBand {
+	return []sigBand{
+		{sig: computeSignal("rsi", 4320, -1), zlim: 2.5, alloc: 0.34, period: 4320},
+		{sig: computeSignal("sma", 4320, -1), zlim: 2.5, alloc: 0.33, period: 4320},
+		{sig: computeSignal("ema", 4320, -1), zlim: 2.5, alloc: 0.33, period: 4320},
+	}
+}
+
+// simulateUniverse runs the fixed config over a subset of assets (uni = global
+// indices; USDT is implicit cash) with an optional 100%-BTC starting position.
+func simulateUniverse(bands []sigBand, cashGate bool, edgeMult float64, minHold int, regime bool, uni []int, initBTC bool) []point {
+	na, n, nb := len(pairs), len(times), len(bands)
+	roundTrip := 2 * tradeCost
+	alpha := make([]float64, nb)
+	maxPeriod := 0.0
+	for b := range bands {
+		alpha[b] = 2.0 / (bands[b].period + 1.0)
+		if bands[b].period > maxPeriod {
+			maxPeriod = bands[b].period
+		}
+	}
+	smooth := 2.0 / (maxPeriod + 1.0)
+	meanGap := mat(nb, na)
+	varGap := mat(nb, na)
+	prevTarget := make([]float64, na)
+	qty := make([]float64, na)
+	lastTrade := make([]int, na)
+	for a := range lastTrade {
+		lastTrade[a] = -minHold
+	}
+	cash := 10000.0
+	if initBTC && prices[0][0] > 0 { // BTC is pairs[0]
+		qty[0] = 10000.0 / prices[0][0]
+		cash = 0
+	}
+	eq := make([]point, 0, n)
+
+	for t := 0; t < n; t++ {
+		total := cash
+		for _, a := range uni {
+			total += qty[a] * prices[a][t]
+		}
+		raw := make([]float64, na)
+		conv := make([]float64, na)
+		regimeCash := regime && t < len(btcAbove) && !btcAbove[t]
+		for b := range bands {
+			if regimeCash {
+				break
+			}
+			var meanSig, wSig float64
+			var nv int
+			for _, a := range uni {
+				s := bands[b].sig[a][t]
+				if math.IsNaN(s) {
+					continue
+				}
+				meanSig += s
+				nv++
+				if total > 0 {
+					wSig += (qty[a] * prices[a][t] / total) * s
+				}
+			}
+			if nv > 0 {
+				meanSig /= float64(nv)
+			}
+			if cashGate && (nv == 0 || meanSig <= 0) {
+				continue
+			}
+			scores := make([]float64, na)
+			var sum float64
+			for _, a := range uni {
+				s := bands[b].sig[a][t]
+				if math.IsNaN(s) {
+					continue
+				}
+				gap := s - wSig
+				mg := meanGap[b][a]
+				varGap[b][a] = (1 - alpha[b]) * (varGap[b][a] + alpha[b]*(gap-mg)*(gap-mg))
+				meanGap[b][a] = mg + alpha[b]*(gap-mg)
+				if sd := math.Sqrt(varGap[b][a]); sd > 0 {
+					if z := gap / sd; z > bands[b].zlim {
+						scores[a] = z - bands[b].zlim
+						sum += scores[a]
+					}
+				}
+			}
+			if sum > 0 {
+				for _, a := range uni {
+					raw[a] += bands[b].alloc * scores[a] / sum
+					conv[a] += bands[b].alloc * scores[a]
+				}
+			}
+		}
+		targets := make([]float64, na)
+		for _, a := range uni {
+			targets[a] = prevTarget[a] + smooth*(raw[a]-prevTarget[a])
+			prevTarget[a] = targets[a]
+		}
+		if total > 0 {
+			for _, a := range uni {
+				if prices[a][t] <= 0 || t-lastTrade[a] < minHold {
+					continue
+				}
+				cur := qty[a] * prices[a][t] / total
+				if cur-targets[a] <= driftBand {
+					continue
+				}
+				dv := targets[a]*total - qty[a]*prices[a][t]
+				qty[a] += dv / prices[a][t]
+				cash += (-dv) * (1 - tradeCost)
+				lastTrade[a] = t
+			}
+			for _, a := range uni {
+				if prices[a][t] <= 0 || t-lastTrade[a] < minHold {
+					continue
+				}
+				cur := qty[a] * prices[a][t] / total
+				dw := targets[a] - cur
+				if dw <= driftBand || dw*conv[a] <= edgeMult*roundTrip {
+					continue
+				}
+				dv := dw * total
+				if dv > cash {
+					dv = cash
+				}
+				qty[a] += dv / prices[a][t]
+				cash -= dv * (1 + tradeCost)
+				lastTrade[a] = t
+			}
+		}
+		v := cash
+		for _, a := range uni {
+			v += qty[a] * prices[a][t]
+		}
+		eq = append(eq, point{t: times[t], v: v})
+	}
+	return eq
+}
+
+// runUniverseMode runs tests (a)/(b)/(c) on Q4-2024 and Q1-2025.
+func runUniverseMode(full map[string][]point) {
+	d := func(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
+	idx := map[string]int{}
+	for i, p := range pairs {
+		idx[p] = i
+	}
+	windows := []struct {
+		name string
+		s, e time.Time
+	}{
+		{"Q4-2024", d("2024-10-01"), d("2024-12-31")},
+		{"Q1-2025", d("2025-01-01"), d("2025-03-31")},
+	}
+	uniA := []int{idx["BTC"]}
+	uniB := []int{idx["BTC"], idx["SOL"]}
+	uniCbig := []int{idx["BTC"], idx["ETH"], idx["SOL"], idx["XRP"], idx["AVAX"], idx["DOGE"]}
+	uniCsmall := []int{idx["BTC"], idx["SOL"]}
+
+	type row struct {
+		window                 string
+		sRet, sSh, sSo         float64
+		bench1, bench2, bench3 float64
+	}
+	var a, b, c []row
+	const cg, eg, mh, rg = true, 4.0, 1440, true
+
+	for _, w := range windows {
+		buildMatrix(full, w.s, w.e)
+		computeBTCRegime(1440)
+		scoreS, scoreE = w.s, w.e
+		bands := defaultTestBands()
+		btc := func() float64 { return windowReturn(seriesOf("BTC"), w.s, w.e) }
+		ewOf := func(ps ...string) float64 {
+			var sum float64
+			for _, p := range ps {
+				sum += windowReturn(seriesOf(p), w.s, w.e)
+			}
+			return sum / float64(len(ps))
+		}
+		// (a) BTC + cash, start cash
+		ca := simulateUniverse(bands, cg, eg, mh, rg, uniA, false)
+		a = append(a, row{w.name, windowReturn(ca, w.s, w.e), windowSharpe(ca, w.s, w.e), windowSortino(ca, w.s, w.e), btc(), 0, 0})
+		// (b) BTC + SOL + cash, start cash
+		cb := simulateUniverse(bands, cg, eg, mh, rg, uniB, false)
+		b = append(b, row{w.name, windowReturn(cb, w.s, w.e), windowSharpe(cb, w.s, w.e), windowSortino(cb, w.s, w.e), btc(), ewOf("BTC", "SOL"), 0})
+		// (c) big universe vs BTC+SOL, both start 100% BTC
+		cbig := simulateUniverse(bands, cg, eg, mh, rg, uniCbig, true)
+		csmall := simulateUniverse(bands, cg, eg, mh, rg, uniCsmall, true)
+		c = append(c, row{w.name, windowReturn(cbig, w.s, w.e), windowSharpe(cbig, w.s, w.e), windowSortino(cbig, w.s, w.e), windowReturn(csmall, w.s, w.e), windowSharpe(csmall, w.s, w.e), windowSortino(csmall, w.s, w.e)})
+	}
+
+	out := "# sharpetilt universe tests (fixed config: RSI/SMA/EMA reversion 3d z2.5, cash, edge4x, hold1d, btcRegime)\n\n"
+	out += "## (a) Strategy {BTC + USDT cash} vs 100% BTC\n\n| Window | Strat ret | Sharpe | Sortino | 100% BTC |\n|---|---|---|---|---|\n"
+	for _, r := range a {
+		out += fmt.Sprintf("| %s | %+.2f%% | %.2f | %.2f | %+.2f%% |\n", r.window, r.sRet*100, r.sSh, r.sSo, r.bench1*100)
+	}
+	out += "\n## (b) Strategy {BTC + SOL + USDT cash} vs 100% BTC vs equal-weight BTC+SOL\n\n| Window | Strat ret | Sharpe | Sortino | 100% BTC | EW BTC+SOL |\n|---|---|---|---|---|---|\n"
+	for _, r := range b {
+		out += fmt.Sprintf("| %s | %+.2f%% | %.2f | %.2f | %+.2f%% | %+.2f%% |\n", r.window, r.sRet*100, r.sSh, r.sSo, r.bench1*100, r.bench2*100)
+	}
+	out += "\n## (c) Does adding assets help? Both start 100% BTC, same config\n\n| Window | 6-asset ret (Sh/So) | BTC+SOL ret (Sh/So) | Δ return |\n|---|---|---|---|\n"
+	for _, r := range c {
+		out += fmt.Sprintf("| %s | %+.2f%% (%.2f/%.2f) | %+.2f%% (%.2f/%.2f) | %+.2f%% |\n", r.window, r.sRet*100, r.sSh, r.sSo, r.bench1*100, r.bench2, r.bench3, (r.sRet-r.bench1)*100)
+	}
+	if err := os.WriteFile(dir+"/walkforward/universe_results.md", []byte(out), 0o644); err != nil {
+		fmt.Println("write:", err)
+	}
+	fmt.Print(out)
+	fmt.Println("UNIVERSE_DONE")
 }
 
 // buildMatrix populates the global aligned times + per-asset price matrix from
