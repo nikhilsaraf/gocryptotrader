@@ -107,6 +107,11 @@ func (s *Strategy) OnSignal(d data.Handler, f funding.IFundingTransferer, _ port
 			return nil, err
 		}
 	case latestRSIValue.LessThanOrEqual(s.rsiLow):
+		if !priceAboveSMA(backfilledData, trendSMAPeriod) {
+			es.SetDirection(order.DoNothing)
+			es.AppendReason("oversold but price below SMA200 downtrend, not catching the knife")
+			break
+		}
 		es.SetDirection(order.Buy)
 		if err := s.setRebalanceLimit(&es, f, s.targetHigh); err != nil {
 			return nil, err
