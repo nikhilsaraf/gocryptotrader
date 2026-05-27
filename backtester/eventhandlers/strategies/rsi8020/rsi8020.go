@@ -25,7 +25,7 @@ const (
 	targetHighKey = "target-allocation-high"
 	targetLowKey  = "target-allocation-low"
 	// trendSMAPeriod is the lookback for the simple moving average trend filter
-	trendSMAPeriod = 200
+	trendSMAPeriod = 50
 	// trendBand is the deadband around the SMA (fraction) within which the
 	// trend is treated as neutral, to avoid whipsawing on crossings
 	trendBand = 0.05
