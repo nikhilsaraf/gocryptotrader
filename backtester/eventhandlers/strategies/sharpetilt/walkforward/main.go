@@ -17,14 +17,12 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/backtester/config"
 	btkline "github.com/thrasher-corp/gocryptotrader/backtester/data/kline"
 	backtest "github.com/thrasher-corp/gocryptotrader/backtester/engine"
-	"github.com/thrasher-corp/gocryptotrader/backtester/eventhandlers/statistics"
 	"github.com/thrasher-corp/gocryptotrader/database"
 	"github.com/thrasher-corp/gocryptotrader/database/drivers"
 	sqlite3 "github.com/thrasher-corp/gocryptotrader/database/drivers/sqlite3"
 	"github.com/thrasher-corp/gocryptotrader/database/repository"
 	dbcandle "github.com/thrasher-corp/gocryptotrader/database/repository/candle"
 	dbexchange "github.com/thrasher-corp/gocryptotrader/database/repository/exchange"
-	"github.com/thrasher-corp/gocryptotrader/exchanges/kline"
 	gctlog "github.com/thrasher-corp/gocryptotrader/log"
 	"github.com/thrasher-corp/goose"
 )
@@ -37,7 +35,7 @@ const (
 	dbFile       = "sharpetilt_cache.db"
 	exchangeName = "binance"
 	resultsPath  = dir + "/walkforward/walkforward_results.md"
-	intervalNS   = int64(60000000000) // 1m
+	dbIntervalS  = int64(60)          // gct stores candle interval in seconds
 )
 
 var pairs = []string{"BTC", "ETH", "DOGE", "XRP", "SOL", "ZEC", "LINK", "AVAX", "USDC", "HBAR"}
@@ -76,11 +74,7 @@ func main() {
 
 	curves := make([][]point, len(combos))
 	for i, c := range combos {
-		curves[i], err = runEquity(c)
-		if err != nil {
-			fmt.Printf("runEquity %v: %v\n", c, err)
-			os.Exit(1)
-		}
+		curves[i] = simulate(c, closes)
 		fmt.Fprintf(os.Stderr, "combo %s: pts=%d final=%.0f\n", c, len(curves[i]), last(curves[i]))
 	}
 
@@ -138,63 +132,132 @@ func last(p []point) float64 {
 	return p[len(p)-1].v
 }
 
-// runEquity runs one combo over the full window from the DB cache and returns
-// the portfolio USD equity curve.
-func runEquity(c combo) ([]point, error) {
-	cfg, err := dbConfig(c)
-	if err != nil {
-		return nil, err
-	}
-	bt, err := backtest.NewBacktesterFromConfigs(cfg, &config.BacktesterConfig{})
-	if err != nil {
-		return nil, err
-	}
-	if err = bt.ExecuteStrategy(true); err != nil {
-		return nil, err
-	}
-	stats, ok := bt.Statistic.(*statistics.Statistic)
-	if !ok || stats.FundingStatistics == nil || stats.FundingStatistics.TotalUSDStatistics == nil {
-		return nil, fmt.Errorf("no funding statistics (USD tracking off?)")
-	}
-	hv := stats.FundingStatistics.TotalUSDStatistics.HoldingValues
-	curve := make([]point, len(hv))
-	for i := range hv {
-		curve[i] = point{t: hv[i].Time, v: hv[i].Value.InexactFloat64()}
-	}
-	return curve, nil
-}
+const driftBand = 0.005 // 0.5%, fixed (not swept)
+const tradeCost = 0.00075 // 0.075%/side ≡ 0.15% round-trip spread
 
-func dbConfig(c combo) (*config.Config, error) {
-	cfg, err := config.ReadStrategyConfigFromFile(apiTemplate)
-	if err != nil {
-		return nil, err
+// simulate runs a fast in-memory backtest of the sharpetilt allocation rule
+// over the cached closes for one (eval, z) combo, returning the portfolio
+// equity curve. It mirrors the committed sharpetilt strategy: EWMA Sharpe per
+// asset, dollar-weighted portfolio Sharpe, z-gated excess targets with EWMA
+// smoothing, negative-Sharpe exit, and a drift band, with per-side cost on
+// every trade. USDT is implicit cash; USDC is a tradeable near-cash asset.
+func simulate(c combo, closes map[string][]point) []point {
+	na := len(pairs)
+	n := len(closes[pairs[0]])
+	alpha := 2.0 / (c.eval + 1.0)
+	meanRet := make([]float64, na)
+	varRet := make([]float64, na)
+	meanGap := make([]float64, na)
+	varGap := make([]float64, na)
+	prevTarget := make([]float64, na)
+	prevClose := make([]float64, na)
+	havePrev := make([]bool, na)
+	bars := make([]int, na)
+	qty := make([]float64, na)
+	cash := 10000.0
+	eq := make([]point, 0, n)
+
+	for t := 0; t < n; t++ {
+		price := make([]float64, na)
+		for a := range pairs {
+			price[a] = closes[pairs[a]][t].v
+		}
+		sharpe := make([]float64, na)
+		valid := make([]bool, na)
+		for a := range pairs {
+			p := price[a]
+			if havePrev[a] && prevClose[a] > 0 && p > 0 {
+				r := p/prevClose[a] - 1
+				m := meanRet[a]
+				varRet[a] = (1 - alpha) * (varRet[a] + alpha*(r-m)*(r-m))
+				meanRet[a] = m + alpha*(r-m)
+				bars[a]++
+			}
+			if p > 0 {
+				prevClose[a], havePrev[a] = p, true
+			}
+			if sd := math.Sqrt(varRet[a]); float64(bars[a]) >= c.eval && sd > 0 {
+				sharpe[a], valid[a] = meanRet[a]/sd, true
+			}
+		}
+		total := cash
+		for a := range pairs {
+			total += qty[a] * price[a]
+		}
+		var pSharpe float64
+		if total > 0 {
+			for a := range pairs {
+				if valid[a] {
+					pSharpe += (qty[a] * price[a] / total) * sharpe[a]
+				}
+			}
+		}
+		scores := make([]float64, na)
+		var sum float64
+		for a := range pairs {
+			if !valid[a] {
+				continue
+			}
+			gap := sharpe[a] - pSharpe
+			mg := meanGap[a]
+			varGap[a] = (1 - alpha) * (varGap[a] + alpha*(gap-mg)*(gap-mg))
+			meanGap[a] = mg + alpha*(gap-mg)
+			if sharpe[a] < 0 {
+				continue
+			}
+			if sd := math.Sqrt(varGap[a]); sd > 0 {
+				if z := gap / sd; z > c.z {
+					scores[a] = z - c.z
+					sum += scores[a]
+				}
+			}
+		}
+		targets := make([]float64, na)
+		for a := range pairs {
+			raw := 0.0
+			if sum > 0 {
+				raw = scores[a] / sum
+			}
+			targets[a] = prevTarget[a] + alpha*(raw-prevTarget[a])
+			prevTarget[a] = targets[a]
+		}
+		if total > 0 {
+			for a := range pairs { // sells first to free cash
+				if price[a] <= 0 || math.Abs(qty[a]*price[a]/total-targets[a]) <= driftBand {
+					continue
+				}
+				if dv := targets[a]*total - qty[a]*price[a]; dv < 0 {
+					qty[a] += dv / price[a]
+					cash += (-dv) * (1 - tradeCost)
+				}
+			}
+			for a := range pairs { // then buys
+				if price[a] <= 0 || math.Abs(qty[a]*price[a]/total-targets[a]) <= driftBand {
+					continue
+				}
+				if dv := targets[a]*total - qty[a]*price[a]; dv > 0 {
+					if dv > cash {
+						dv = cash
+					}
+					qty[a] += dv / price[a]
+					cash -= dv * (1 + tradeCost)
+				}
+			}
+		}
+		v := cash
+		for a := range pairs {
+			v += qty[a] * price[a]
+		}
+		eq = append(eq, point{t: closes[pairs[0]][t].t, v: v})
 	}
-	cfg.DataSettings.APIData = nil
-	cfg.DataSettings.Interval = kline.Interval(intervalNS)
-	cfg.DataSettings.DatabaseData = &config.DatabaseData{
-		StartDate: tparse("2025-04-01"),
-		EndDate:   tparse("2025-07-01"),
-		Path:      dbDir,
-		Config: database.Config{
-			Enabled:           true,
-			Driver:            database.DBSQLite,
-			ConnectionDetails: drivers.ConnectionDetails{Database: dbFile},
-		},
-	}
-	cfg.StrategySettings.DisableUSDTracking = false
-	cfg.StrategySettings.CustomSettings = map[string]any{
-		"eval-period": c.eval,
-		"z-threshold": c.z,
-		"drift-band":  0.005,
-	}
-	return cfg, nil
+	return eq
 }
 
 func tparse(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
 
 // ensureData fetches the universe once via API and inserts it into the DB cache.
 func ensureData() error {
-	if it, err := dbcandle.Series(exchangeName, "BTC", "USDT", intervalNS, "spot", tparse("2025-04-01"), tparse("2025-07-01")); err == nil && len(it.Candles) > 1000 {
+	if it, err := dbcandle.Series(exchangeName, "BTC", "USDT", dbIntervalS, "spot", tparse("2025-04-01"), tparse("2025-07-01")); err == nil && len(it.Candles) > 1000 {
 		return nil // already cached
 	}
 	if err := dbexchange.Insert(dbexchange.Details{Name: exchangeName}); err != nil {
@@ -226,7 +289,7 @@ func ensureData() error {
 			ExchangeID: uid.String(),
 			Base:       dk.Item.Pair.Base.String(),
 			Quote:      dk.Item.Pair.Quote.String(),
-			Interval:   intervalNS,
+			Interval:   dbIntervalS,
 			Asset:      dk.Item.Asset.String(),
 		}
 		for _, cd := range dk.Item.Candles {
@@ -246,7 +309,7 @@ func ensureData() error {
 func loadCloses() (map[string][]point, error) {
 	out := make(map[string][]point)
 	for _, b := range pairs {
-		it, err := dbcandle.Series(exchangeName, b, "USDT", intervalNS, "spot", tparse("2025-04-01"), tparse("2025-07-01"))
+		it, err := dbcandle.Series(exchangeName, b, "USDT", dbIntervalS, "spot", tparse("2025-04-01"), tparse("2025-07-01"))
 		if err != nil {
 			return nil, err
 		}
