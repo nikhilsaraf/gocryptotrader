@@ -140,13 +140,26 @@ func main() {
 	if len(os.Args) > 1 {
 		arg = os.Args[1]
 	}
-	// OOS mode evaluates the same search on a disjoint window (Q1 2025).
+	// OOS mode evaluates the same search on a disjoint window. The optional
+	// second arg selects the window: "q1" = Q1 2025, "q4" = Q4 2024.
 	oos := arg == "oos"
+	oosLabel := "q1"
 	scoreStart, scoreEnd := "2025-04-01", "2025-06-30"
 	if oos {
-		dataStart, dataEnd = "2025-01-01", "2025-04-01"
-		apiCfg = "/tmp/api10_q1.strat"
-		scoreStart, scoreEnd = "2025-01-01", "2025-03-31"
+		if len(os.Args) > 2 {
+			oosLabel = os.Args[2]
+		}
+		switch oosLabel {
+		case "q4":
+			dataStart, dataEnd = "2024-10-01", "2025-01-01"
+			apiCfg = "/tmp/api10_q4.strat"
+			scoreStart, scoreEnd = "2024-10-01", "2024-12-31"
+		default:
+			oosLabel = "q1"
+			dataStart, dataEnd = "2025-01-01", "2025-04-01"
+			apiCfg = "/tmp/api10_q1.strat"
+			scoreStart, scoreEnd = "2025-01-01", "2025-03-31"
+		}
 	}
 
 	if err := setupDB(); err != nil {
@@ -326,8 +339,8 @@ func main() {
 	outPath := resultsPath
 	title := "combine stage — in-sample 2025-04-01..06-30"
 	if oos {
-		outPath = dir + "/walkforward/oos_results.md"
-		title = "OUT-OF-SAMPLE validation — Q1 2025 (2025-01-01..03-31), disjoint from the in-sample window"
+		outPath = fmt.Sprintf("%s/walkforward/oos_results_%s.md", dir, oosLabel)
+		title = fmt.Sprintf("OUT-OF-SAMPLE validation — %s (%s..%s), disjoint from the in-sample window", oosLabel, scoreStart, scoreEnd)
 	}
 	out := "# sharpetilt " + title + " (1m)\n\n"
 	out += fmt.Sprintf("Combinations evaluated: **%d** · runtime **%s** · cores %d.\n", combos, elapsed.Round(time.Millisecond), runtime.NumCPU())
