@@ -1,17 +1,22 @@
-// Command walkforward brute-forces the sharpetilt hyperparameter space over a
-// one-month scoring window (with warmup) using the cached 1m candles, and
-// reports the top and bottom performers. Each config is up to three bands; per
-// band we vary eval period, z-limit and a per-band excludeNegative flag, plus
-// an allocation profile across the bands. Runs are parallelised across cores.
+// Command walkforward optimizes each sub-signal (Sharpe, Sortino, RSI, SMA, EMA)
+// independently over a one-month scoring window using cached 1m candles. Each
+// indicator is a memoized per-(period[,direction]) signal provider; a shared
+// allocation engine turns a signal into target weights via a z-gate vs the
+// portfolio signal, an optional cash gate, an edge>N*cost rebalance gate and a
+// drift band. Within each indicator cohort every (period,z,exclude,edge,cash)
+// combination is evaluated and ranked by the equity Sharpe, and the cohort
+// winner is the seed for the later combination stage.
+//
+// Usage: walkforward           run the full staged optimization
+//
+//	walkforward smoke     run a few configs as a correctness check
 package main
 
 import (
 	"fmt"
 	"math"
 	"os"
-	"runtime"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/thrasher-corp/gocryptotrader/backtester/common"
@@ -35,37 +40,61 @@ const (
 	dbDir        = "/tmp"
 	dbFile       = "sharpetilt_cache.db"
 	exchangeName = "binance"
-	resultsPath  = dir + "/walkforward/sweep_results.md"
+	resultsPath  = dir + "/walkforward/sub_signal_results.md"
 	dbIntervalS  = int64(60)
 	driftBand    = 0.005
-	tradeCost    = 0.00075
+	tradeCost    = 0.00075 // per side; round-trip = 2x
 )
 
 var pairs = []string{"BTC", "ETH", "DOGE", "XRP", "SOL", "ZEC", "LINK", "AVAX", "USDC", "HBAR"}
 
-// search dimensions
+// search dimensions (sub-hour bands removed: periods >= 60m)
 var (
-	evalOpts  = []float64{15, 30, 60, 180, 1440, 4320}
-	zOpts     = []float64{0.5, 1.0, 1.5, 2.0, 2.5}
-	excOpts   = []bool{false, true}
-	allocProf = []string{"equal", "incr", "decr"}
+	periodOpts = []float64{60, 180, 1440, 4320} // 1h, 3h, 1d, 3d (in 1m bars)
+	zOpts      = []float64{0.5, 1.0, 1.5, 2.0, 2.5}
+	excOpts    = []bool{false, true}
+	edgeOpts   = []float64{1, 2, 4, 8} // rebalance only if buy edge > N * round-trip cost
+	cashOpts   = []bool{false, true}   // invest only if the average signal is positive
 )
+
+// indicators is the set of sub-signals optimized independently this stage.
+var indicators = []struct {
+	kind string
+	dirs []int // +1 momentum, -1 reversion; one entry for single-direction signals
+}{
+	{"sharpe", []int{+1}},
+	{"sortino", []int{+1}},
+	{"rsi", []int{+1, -1}},
+	{"sma", []int{+1}},
+	{"ema", []int{+1}},
+}
 
 type point struct {
 	t time.Time
 	v float64
 }
 
-type band struct {
-	eval, zlim, alloc float64
-	excludeNeg        bool
+type params struct {
+	period   float64
+	zlim     float64
+	excNeg   bool
+	edgeMult float64
+	cashGate bool
 }
 
 type result struct {
-	desc   string
-	ret    float64
-	sharpe float64
+	indicator string
+	desc      string
+	sharpe    float64
+	ret       float64
 }
+
+var (
+	times  []time.Time
+	prices [][]float64 // [asset][t]
+	scoreS time.Time
+	scoreE time.Time
+)
 
 func main() {
 	setupLogger()
@@ -83,303 +112,326 @@ func main() {
 		os.Exit(1)
 	}
 	d := func(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
-	simS, simE := d("2025-05-20"), d("2025-06-30") // includes warmup for the 4320-bar (3-day) band
-	scoreS, scoreE := d("2025-06-01"), d("2025-06-30")
-	closes := sliceCloses(full, simS, simE)
+	simS, simE := d("2025-05-20"), d("2025-06-30") // warmup for the 4320-bar (3d) period
+	scoreS, scoreE = d("2025-06-01"), d("2025-06-30")
+	buildMatrix(full, simS, simE)
 
-	configs := genConfigs()
-	fmt.Fprintf(os.Stderr, "configs: %d, cores: %d\n", len(configs), runtime.NumCPU())
+	smoke := len(os.Args) > 1 && os.Args[1] == "smoke"
+	if smoke {
+		runSmoke()
+		return
+	}
 
-	results := make([]result, len(configs))
-	var wg sync.WaitGroup
-	jobs := make(chan int, len(configs))
-	worker := func() {
-		defer wg.Done()
-		for idx := range jobs {
-			curve := simulate(configs[idx].bands, closes)
-			results[idx] = result{
-				desc:   configs[idx].desc,
-				ret:    windowReturn(curve, scoreS, scoreE),
-				sharpe: windowSharpe(curve, scoreS, scoreE),
+	var all []result
+	byInd := map[string][]result{}
+	for _, ind := range indicators {
+		for _, p := range periodOpts {
+			for _, sgn := range ind.dirs {
+				sig := computeSignal(ind.kind, int(p), sgn)
+				for _, z := range zOpts {
+					for _, ex := range excOpts {
+						for _, eg := range edgeOpts {
+							for _, cg := range cashOpts {
+								pr := params{p, z, ex, eg, cg}
+								curve := simulateSignal(sig, pr)
+								r := result{
+									indicator: ind.kind,
+									desc:      descParams(ind.kind, sgn, pr),
+									sharpe:    windowSharpe(curve, scoreS, scoreE),
+									ret:       windowReturn(curve, scoreS, scoreE),
+								}
+								all = append(all, r)
+								byInd[ind.kind] = append(byInd[ind.kind], r)
+							}
+						}
+					}
+				}
 			}
 		}
 	}
-	for range runtime.NumCPU() {
-		wg.Add(1)
-		go worker()
-	}
-	for i := range configs {
-		jobs <- i
-	}
-	close(jobs)
-	wg.Wait()
 
-	sort.Slice(results, func(i, j int) bool { return results[i].ret > results[j].ret })
-
-	btc := windowReturn(closes["BTC"], scoreS, scoreE) - tradeCost
-	ew := equalWeightReturn(closes, scoreS, scoreE) - tradeCost
-
-	out := fmt.Sprintf("# sharpetilt brute-force sweep — scoring window 2025-06-01..06-30 (1m)\n\n")
-	out += fmt.Sprintf("Configs evaluated: **%d**. Benchmarks over window: BTC %+.2f%%, equal-weight %+.2f%%.\n", len(configs), btc*100, ew*100)
-	out += "Ranked by total return over the scoring month (Sharpe shown alongside).\n\n"
-	out += "## Top 5\n\n| Rank | Return | Sharpe | Config |\n|---|---|---|---|\n"
-	for i := 0; i < 5 && i < len(results); i++ {
-		out += fmt.Sprintf("| %d | %+.2f%% | %.2f | %s |\n", i+1, results[i].ret*100, results[i].sharpe, results[i].desc)
+	btc := windowReturn(seriesOf("BTC"), scoreS, scoreE) - 2*tradeCost
+	ew := equalWeightReturn(scoreS, scoreE) - 2*tradeCost
+	out := fmt.Sprintf("# sharpetilt sub-signal optimization — scoring window 2025-06-01..06-30 (1m)\n\n")
+	out += fmt.Sprintf("Configs: **%d**. Benchmarks: BTC %+.2f%%, equal-weight %+.2f%%. Ranked by equity Sharpe.\n\n", len(all), btc*100, ew*100)
+	for _, ind := range indicators {
+		rs := byInd[ind.kind]
+		sort.Slice(rs, func(i, j int) bool { return rs[i].sharpe > rs[j].sharpe })
+		out += fmt.Sprintf("## %s — cohort winner + top 3\n\n| Sharpe | Return | Config |\n|---|---|---|\n", ind.kind)
+		for i := 0; i < 3 && i < len(rs); i++ {
+			out += fmt.Sprintf("| %.2f | %+.2f%% | %s |\n", rs[i].sharpe, rs[i].ret*100, rs[i].desc)
+		}
+		out += "\n"
 	}
-	out += "\n## Bottom 5\n\n| Rank | Return | Sharpe | Config |\n|---|---|---|---|\n"
-	for i := 0; i < 5 && i < len(results); i++ {
-		r := results[len(results)-1-i]
-		out += fmt.Sprintf("| %d | %+.2f%% | %.2f | %s |\n", i+1, r.ret*100, r.sharpe, r.desc)
+	sort.Slice(all, func(i, j int) bool { return all[i].sharpe > all[j].sharpe })
+	out += "## Overall top 5\n\n| Sharpe | Return | Config |\n|---|---|---|\n"
+	for i := 0; i < 5 && i < len(all); i++ {
+		out += fmt.Sprintf("| %.2f | %+.2f%% | %s |\n", all[i].sharpe, all[i].ret*100, all[i].desc)
 	}
 
 	if err := os.WriteFile(resultsPath, []byte(out), 0o644); err != nil {
 		fmt.Println("write:", err)
 	}
 	fmt.Print(out)
-	fmt.Println("SWEEP_DONE")
+	fmt.Println("STAGE_DONE")
 }
 
-type cfg struct {
-	bands []band
-	desc  string
+func runSmoke() {
+	fmt.Println("SMOKE — a few configs to verify correctness (not the full test)")
+	cases := []struct {
+		kind string
+		sgn  int
+		p    params
+	}{
+		{"sharpe", +1, params{1440, 1.0, true, 4, true}},
+		{"sortino", +1, params{1440, 1.0, false, 4, false}},
+		{"rsi", -1, params{1440, 1.0, false, 2, false}},
+		{"sma", +1, params{1440, 1.0, false, 4, true}},
+		{"ema", +1, params{180, 1.5, false, 1, false}},
+	}
+	for _, c := range cases {
+		sig := computeSignal(c.kind, int(c.p.period), c.sgn)
+		curve := simulateSignal(sig, c.p)
+		fmt.Printf("%-30s final=$%.0f ret=%+.2f%% sharpe=%.2f pts=%d\n",
+			descParams(c.kind, c.sgn, c.p), curve[len(curve)-1].v,
+			windowReturn(curve, scoreS, scoreE)*100, windowSharpe(curve, scoreS, scoreE), len(curve))
+	}
 }
 
-// genConfigs enumerates the full search space: 1-3 bands with distinct eval
-// periods (ordered short->long), each band's z-limit and excludeNeg varied
-// independently, and an allocation profile across bands.
-func genConfigs() []cfg {
-	var out []cfg
-	// 1 band
-	for _, e := range evalOpts {
-		for _, z := range zOpts {
-			for _, x := range excOpts {
-				b := band{eval: e, zlim: z, alloc: 1, excludeNeg: x}
-				out = append(out, cfg{[]band{b}, descBands([]band{b}, "single")})
-			}
+func descParams(kind string, sgn int, p params) string {
+	dirStr := ""
+	if kind == "rsi" {
+		if sgn > 0 {
+			dirStr = "/mom"
+		} else {
+			dirStr = "/rev"
 		}
 	}
-	// 2 and 3 bands: distinct eval index combinations (ascending)
-	ne := len(evalOpts)
-	for i := 0; i < ne; i++ {
-		for j := i + 1; j < ne; j++ {
-			out = append(out, expand([]int{i, j})...)
-			for k := j + 1; k < ne; k++ {
-				out = append(out, expand([]int{i, j, k})...)
-			}
-		}
+	ex := ""
+	if p.excNeg {
+		ex = "/exΘ"
 	}
-	return out
+	cg := ""
+	if p.cashGate {
+		cg = "/cash"
+	}
+	return fmt.Sprintf("%s%s p=%gm z%.1f edge%gx%s%s", kind, dirStr, p.period, p.zlim, p.edgeMult, ex, cg)
 }
 
-// expand produces every (z, excludeNeg, allocProfile) combination for a fixed
-// set of eval indices.
-func expand(idx []int) []cfg {
-	k := len(idx)
-	var out []cfg
-	zc := make([]float64, k)
-	xc := make([]bool, k)
-	var recZ func(p int)
-	var recX func(p int, z []float64)
-	recX = func(p int, z []float64) {
-		if p == k {
-			for _, prof := range allocProf {
-				w := allocWeights(k, prof)
-				bs := make([]band, k)
-				for m := 0; m < k; m++ {
-					bs[m] = band{eval: evalOpts[idx[m]], zlim: z[m], alloc: w[m], excludeNeg: xc[m]}
+// computeSignal returns a per-asset, per-bar signal series (NaN until warm).
+// Every signal is centred so that >0 means bullish/strong, enabling a uniform
+// allocation engine and cash gate. sgn flips RSI between momentum/reversion.
+func computeSignal(kind string, period, sgn int) [][]float64 {
+	na, n := len(pairs), len(times)
+	out := mat(na, n)
+	for a := 0; a < na; a++ {
+		px := prices[a]
+		switch kind {
+		case "sharpe", "sortino":
+			// m = EWMA mean return; v = EWMA variance (sharpe) or EWMA
+			// downside-squared (sortino). signal = m / sqrt(v).
+			alpha := 2.0 / (float64(period) + 1.0)
+			var m, v float64
+			bars := 0
+			for t := 0; t < n; t++ {
+				out[a][t] = math.NaN()
+				if t > 0 && px[t-1] > 0 && px[t] > 0 {
+					r := px[t]/px[t-1] - 1
+					pm := m
+					if kind == "sortino" {
+						dn := 0.0
+						if r < 0 {
+							dn = r
+						}
+						v = (1 - alpha) * (v + alpha*dn*dn)
+					} else {
+						v = (1 - alpha) * (v + alpha*(r-pm)*(r-pm))
+					}
+					m = pm + alpha*(r-pm)
+					bars++
 				}
-				out = append(out, cfg{bs, descBands(bs, prof)})
+				if bars >= period {
+					if sd := math.Sqrt(v); sd > 0 {
+						out[a][t] = m / sd
+					}
+				}
 			}
-			return
-		}
-		for _, x := range excOpts {
-			xc[p] = x
-			recX(p+1, z)
+		case "ema":
+			alpha := 2.0 / (float64(period) + 1.0)
+			ema := px[0]
+			for t := 0; t < n; t++ {
+				out[a][t] = math.NaN()
+				if px[t] > 0 {
+					ema = ema + alpha*(px[t]-ema)
+				}
+				if t >= period && ema > 0 {
+					out[a][t] = float64(sgn) * (px[t]/ema - 1)
+				}
+			}
+		case "sma":
+			var sum float64
+			for t := 0; t < n; t++ {
+				out[a][t] = math.NaN()
+				sum += px[t]
+				if t >= period {
+					sum -= px[t-period]
+				}
+				if t >= period-1 {
+					sma := sum / float64(period)
+					if sma > 0 {
+						out[a][t] = float64(sgn) * (px[t]/sma - 1)
+					}
+				}
+			}
+		case "rsi":
+			alpha := 1.0 / float64(period) // Wilder smoothing
+			var avgGain, avgLoss float64
+			for t := 0; t < n; t++ {
+				out[a][t] = math.NaN()
+				if t > 0 {
+					ch := px[t] - px[t-1]
+					g, l := 0.0, 0.0
+					if ch > 0 {
+						g = ch
+					} else {
+						l = -ch
+					}
+					avgGain += alpha * (g - avgGain)
+					avgLoss += alpha * (l - avgLoss)
+				}
+				if t >= period {
+					rsi := 100.0
+					if avgLoss > 0 {
+						rsi = 100 - 100/(1+avgGain/avgLoss)
+					}
+					out[a][t] = float64(sgn) * (rsi - 50) // momentum: high RSI bullish; rev flips
+				}
+			}
 		}
 	}
-	recZ = func(p int) {
-		if p == k {
-			z := make([]float64, k)
-			copy(z, zc)
-			recX(0, z)
-			return
-		}
-		for _, z := range zOpts {
-			zc[p] = z
-			recZ(p + 1)
-		}
-	}
-	recZ(0)
 	return out
 }
 
-func allocWeights(k int, prof string) []float64 {
-	w := make([]float64, k)
-	switch prof {
-	case "equal":
-		for i := range w {
-			w[i] = 1.0 / float64(k)
-		}
-	case "incr": // more to longer eval (later index)
-		var tot float64
-		for i := range w {
-			w[i] = float64(i + 1)
-			tot += w[i]
-		}
-		for i := range w {
-			w[i] /= tot
-		}
-	case "decr": // more to shorter eval
-		var tot float64
-		for i := range w {
-			w[i] = float64(k - i)
-			tot += w[i]
-		}
-		for i := range w {
-			w[i] /= tot
-		}
-	}
-	return w
-}
-
-func descBands(bs []band, prof string) string {
-	s := ""
-	for i, b := range bs {
-		if i > 0 {
-			s += " + "
-		}
-		ex := ""
-		if b.excludeNeg {
-			ex = " exΘ"
-		}
-		s += fmt.Sprintf("%gm/z%.1f/%.0f%%%s", b.eval, b.zlim, b.alloc*100, ex)
-	}
-	if len(bs) > 1 {
-		s += " [" + prof + "]"
-	}
-	return s
-}
-
-// simulate runs the generalized multi-band allocation rule over closes and
-// returns the portfolio equity curve. excludeNeg is per band.
-func simulate(bands []band, closes map[string][]point) []point {
-	na, nb := len(pairs), len(bands)
-	n := len(closes[pairs[0]])
-	alpha := make([]float64, nb)
-	for b := range bands {
-		alpha[b] = 2.0 / (bands[b].eval + 1.0)
-	}
-	smooth := alpha[nb-1]
-	meanRet, varRet := mat(nb, na), mat(nb, na)
-	meanGap, varGap := mat(nb, na), mat(nb, na)
+// simulateSignal turns a signal series into an equity curve. Target weights come
+// from a z-gate of each asset's signal vs the dollar-weighted portfolio signal;
+// an optional cash gate forces cash when the average signal is non-positive; a
+// drift band plus an edge>N*roundTripCost gate (buys only — de-risking is never
+// gated) control turnover. Targets are EWMA-smoothed by the period's decay.
+func simulateSignal(sig [][]float64, p params) []point {
+	na, n := len(pairs), len(times)
+	alpha := 2.0 / (p.period + 1.0)
+	roundTrip := 2 * tradeCost
+	meanGap := make([]float64, na)
+	varGap := make([]float64, na)
 	prevTarget := make([]float64, na)
-	prevClose := make([]float64, na)
-	havePrev := make([]bool, na)
-	bars := make([]int, na)
 	qty := make([]float64, na)
 	cash := 10000.0
 	eq := make([]point, 0, n)
 
 	for t := 0; t < n; t++ {
-		price := make([]float64, na)
-		for a := range pairs {
-			price[a] = closes[pairs[a]][t].v
-		}
-		for a := range pairs {
-			p := price[a]
-			if havePrev[a] && prevClose[a] > 0 && p > 0 {
-				r := p/prevClose[a] - 1
-				for b := range bands {
-					m := meanRet[b][a]
-					varRet[b][a] = (1 - alpha[b]) * (varRet[b][a] + alpha[b]*(r-m)*(r-m))
-					meanRet[b][a] = m + alpha[b]*(r-m)
-				}
-				bars[a]++
-			}
-			if p > 0 {
-				prevClose[a], havePrev[a] = p, true
-			}
-		}
 		total := cash
 		for a := range pairs {
-			total += qty[a] * price[a]
+			total += qty[a] * prices[a][t]
 		}
-		raw := make([]float64, na)
-		for b := range bands {
-			sh := make([]float64, na)
-			valid := make([]bool, na)
-			for a := range pairs {
-				if sd := math.Sqrt(varRet[b][a]); float64(bars[a]) >= bands[b].eval && sd > 0 {
-					sh[a], valid[a] = meanRet[b][a]/sd, true
-				}
+		// average and dollar-weighted portfolio signal over valid assets
+		var meanSig, wSig float64
+		var nv int
+		for a := range pairs {
+			s := sig[a][t]
+			if math.IsNaN(s) {
+				continue
 			}
-			var pSharpe float64
+			meanSig += s
+			nv++
 			if total > 0 {
-				for a := range pairs {
-					if valid[a] {
-						pSharpe += (qty[a] * price[a] / total) * sh[a]
-					}
-				}
+				wSig += (qty[a] * prices[a][t] / total) * s
 			}
+		}
+		if nv > 0 {
+			meanSig /= float64(nv)
+		}
+
+		raw := make([]float64, na)
+		zc := make([]float64, na)
+		forceCash := p.cashGate && (nv == 0 || meanSig <= 0)
+		if !forceCash {
 			scores := make([]float64, na)
 			var sum float64
 			for a := range pairs {
-				if !valid[a] {
+				s := sig[a][t]
+				if math.IsNaN(s) {
 					continue
 				}
-				gap := sh[a] - pSharpe
-				mg := meanGap[b][a]
-				varGap[b][a] = (1 - alpha[b]) * (varGap[b][a] + alpha[b]*(gap-mg)*(gap-mg))
-				meanGap[b][a] = mg + alpha[b]*(gap-mg)
-				if bands[b].excludeNeg && sh[a] < 0 {
-					continue
-				}
-				if sd := math.Sqrt(varGap[b][a]); sd > 0 {
-					if z := gap / sd; z > bands[b].zlim {
-						scores[a] = z - bands[b].zlim
+				gap := s - wSig
+				mg := meanGap[a]
+				varGap[a] = (1 - alpha) * (varGap[a] + alpha*(gap-mg)*(gap-mg))
+				meanGap[a] = mg + alpha*(gap-mg)
+				if sd := math.Sqrt(varGap[a]); sd > 0 {
+					z := gap / sd
+					zc[a] = z
+					if p.excNeg && s < 0 {
+						continue
+					}
+					if z > p.zlim {
+						scores[a] = z - p.zlim
 						sum += scores[a]
 					}
 				}
 			}
 			if sum > 0 {
 				for a := range pairs {
-					raw[a] += bands[b].alloc * scores[a] / sum
+					raw[a] = scores[a] / sum
 				}
 			}
 		}
+		// EWMA-smooth targets
 		targets := make([]float64, na)
 		for a := range pairs {
-			targets[a] = prevTarget[a] + smooth*(raw[a]-prevTarget[a])
+			targets[a] = prevTarget[a] + alpha*(raw[a]-prevTarget[a])
 			prevTarget[a] = targets[a]
 		}
 		if total > 0 {
-			for a := range pairs {
-				if price[a] <= 0 || math.Abs(qty[a]*price[a]/total-targets[a]) <= driftBand {
+			for a := range pairs { // sells / de-risk first (never edge-gated)
+				if prices[a][t] <= 0 {
 					continue
 				}
-				if dv := targets[a]*total - qty[a]*price[a]; dv < 0 {
-					qty[a] += dv / price[a]
-					cash += (-dv) * (1 - tradeCost)
+				cur := qty[a] * prices[a][t] / total
+				if cur-targets[a] <= driftBand {
+					continue
 				}
+				dv := targets[a]*total - qty[a]*prices[a][t] // < 0
+				qty[a] += dv / prices[a][t]
+				cash += (-dv) * (1 - tradeCost)
 			}
-			for a := range pairs {
-				if price[a] <= 0 || math.Abs(qty[a]*price[a]/total-targets[a]) <= driftBand {
+			for a := range pairs { // buys / increase (edge-gated)
+				if prices[a][t] <= 0 {
 					continue
 				}
-				if dv := targets[a]*total - qty[a]*price[a]; dv > 0 {
-					if dv > cash {
-						dv = cash
-					}
-					qty[a] += dv / price[a]
-					cash -= dv * (1 + tradeCost)
+				cur := qty[a] * prices[a][t] / total
+				dw := targets[a] - cur
+				if dw <= driftBand {
+					continue
 				}
+				conviction := zc[a]
+				if conviction < 0 {
+					conviction = 0
+				}
+				if dw*conviction <= p.edgeMult*roundTrip {
+					continue
+				}
+				dv := dw * total
+				if dv > cash {
+					dv = cash
+				}
+				qty[a] += dv / prices[a][t]
+				cash -= dv * (1 + tradeCost)
 			}
 		}
 		v := cash
 		for a := range pairs {
-			v += qty[a] * price[a]
+			v += qty[a] * prices[a][t]
 		}
-		eq = append(eq, point{t: closes[pairs[0]][t].t, v: v})
+		eq = append(eq, point{t: times[t], v: v})
 	}
 	return eq
 }
@@ -392,16 +444,35 @@ func mat(r, c int) [][]float64 {
 	return m
 }
 
-func sliceCloses(in map[string][]point, s, e time.Time) map[string][]point {
-	out := make(map[string][]point, len(in))
-	for k, v := range in {
-		var w []point
-		for _, p := range v {
-			if !p.t.Before(s) && !p.t.After(e) {
-				w = append(w, p)
+// buildMatrix populates the global aligned times + per-asset price matrix from
+// the sim-window slice of the cached closes.
+func buildMatrix(full map[string][]point, s, e time.Time) {
+	base := windowSlice(full[pairs[0]], s, e)
+	times = make([]time.Time, len(base))
+	for i := range base {
+		times[i] = base[i].t
+	}
+	prices = mat(len(pairs), len(base))
+	for a, b := range pairs {
+		w := windowSlice(full[b], s, e)
+		for i := range w {
+			if i < len(base) {
+				prices[a][i] = w[i].v
 			}
 		}
-		out[k] = w
+	}
+}
+
+func seriesOf(b string) []point {
+	idx := -1
+	for i, p := range pairs {
+		if p == b {
+			idx = i
+		}
+	}
+	out := make([]point, len(times))
+	for t := range times {
+		out[t] = point{t: times[t], v: prices[idx][t]}
 	}
 	return out
 }
@@ -454,14 +525,14 @@ func windowSharpe(curve []point, s, e time.Time) float64 {
 	return mean / sd * math.Sqrt(525600)
 }
 
-func equalWeightReturn(closes map[string][]point, s, e time.Time) float64 {
+func equalWeightReturn(s, e time.Time) float64 {
 	var sum float64
 	var n int
 	for _, b := range pairs {
 		if b == "USDC" {
 			continue
 		}
-		sum += windowReturn(closes[b], s, e)
+		sum += windowReturn(seriesOf(b), s, e)
 		n++
 	}
 	if n == 0 {
