@@ -50,6 +50,13 @@ const (
 
 var pairs = []string{"BTC", "ETH", "DOGE", "XRP", "SOL", "ZEC", "LINK", "AVAX", "USDC", "HBAR"}
 
+// data range + fetch config (mutable: OOS mode points these at Q1 2025).
+var (
+	dataStart = "2025-04-01"
+	dataEnd   = "2025-07-01"
+	apiCfg    = apiTemplate
+)
+
 // search dimensions (sub-hour bands removed: periods >= 60m)
 var (
 	periodOpts = []float64{60, 180, 1440, 4320} // 1h, 3h, 1d, 3d (in 1m bars)
@@ -128,6 +135,20 @@ func computeBTCRegime(period int) {
 
 func main() {
 	setupLogger()
+	d := func(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
+	arg := ""
+	if len(os.Args) > 1 {
+		arg = os.Args[1]
+	}
+	// OOS mode evaluates the same search on a disjoint window (Q1 2025).
+	oos := arg == "oos"
+	scoreStart, scoreEnd := "2025-04-01", "2025-06-30"
+	if oos {
+		dataStart, dataEnd = "2025-01-01", "2025-04-01"
+		apiCfg = "/tmp/api10_q1.strat"
+		scoreStart, scoreEnd = "2025-01-01", "2025-03-31"
+	}
+
 	if err := setupDB(); err != nil {
 		fmt.Println("setupDB:", err)
 		os.Exit(1)
@@ -141,14 +162,11 @@ func main() {
 		fmt.Println("loadCloses:", err)
 		os.Exit(1)
 	}
-	d := func(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
-	// Full cached 3 months; the 4320-bar (3-day) period warms up within early
-	// April (a small, consistent handicap as no data precedes 2025-04-01).
-	simS, simE := d("2025-04-01"), d("2025-06-30")
+	simS, simE := d(scoreStart), d(scoreEnd)
 	scoreS, scoreE = simS, simE
 	buildMatrix(full, simS, simE)
 
-	if len(os.Args) > 1 && os.Args[1] == "smoke" {
+	if arg == "smoke" {
 		runSmoke()
 		return
 	}
@@ -305,7 +323,13 @@ func main() {
 	ew := equalWeightReturn(scoreS, scoreE) - 2*tradeCost
 	sort.Slice(all, func(i, j int) bool { return all[i].sharpe > all[j].sharpe })
 
-	out := "# sharpetilt combine stage — scoring window 2025-04-01..06-30 (1m, full 3 months)\n\n"
+	outPath := resultsPath
+	title := "combine stage — in-sample 2025-04-01..06-30"
+	if oos {
+		outPath = dir + "/walkforward/oos_results.md"
+		title = "OUT-OF-SAMPLE validation — Q1 2025 (2025-01-01..03-31), disjoint from the in-sample window"
+	}
+	out := "# sharpetilt " + title + " (1m)\n\n"
 	out += fmt.Sprintf("Combinations evaluated: **%d** · runtime **%s** · cores %d.\n", combos, elapsed.Round(time.Millisecond), runtime.NumCPU())
 	out += fmt.Sprintf("Benchmarks: BTC %+.2f%%, equal-weight %+.2f%%. Ranked by equity Sharpe (Sortino shown too).\n\n", btc*100, ew*100)
 	out += "## Top 25\n\n| # | Sharpe | Sortino | Return | Config |\n|---|---|---|---|---|\n"
@@ -313,7 +337,7 @@ func main() {
 		out += fmt.Sprintf("| %d | %.2f | %.2f | %+.2f%% | %s |\n", i+1, all[i].sharpe, all[i].sortino, all[i].ret*100, all[i].desc)
 	}
 
-	if err := os.WriteFile(resultsPath, []byte(out), 0o644); err != nil {
+	if err := os.WriteFile(outPath, []byte(out), 0o644); err != nil {
 		fmt.Println("write:", err)
 	}
 	fmt.Print(out)
@@ -888,7 +912,7 @@ func equalWeightReturn(s, e time.Time) float64 {
 func loadCloses() (map[string][]point, error) {
 	out := make(map[string][]point)
 	for _, b := range pairs {
-		it, err := dbcandle.Series(exchangeName, b, "USDT", dbIntervalS, "spot", mustT("2025-04-01"), mustT("2025-07-01"))
+		it, err := dbcandle.Series(exchangeName, b, "USDT", dbIntervalS, "spot", mustT(dataStart), mustT(dataEnd))
 		if err != nil {
 			return nil, err
 		}
@@ -905,7 +929,7 @@ func loadCloses() (map[string][]point, error) {
 func mustT(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
 
 func ensureData() error {
-	if it, err := dbcandle.Series(exchangeName, "BTC", "USDT", dbIntervalS, "spot", mustT("2025-04-01"), mustT("2025-07-01")); err == nil && len(it.Candles) > 1000 {
+	if it, err := dbcandle.Series(exchangeName, "BTC", "USDT", dbIntervalS, "spot", mustT(dataStart), mustT(dataEnd)); err == nil && len(it.Candles) > 1000 {
 		return nil
 	}
 	if err := dbexchange.Insert(dbexchange.Details{Name: exchangeName}); err != nil {
@@ -915,10 +939,11 @@ func ensureData() error {
 	if err != nil {
 		return err
 	}
-	cfg, err := config.ReadStrategyConfigFromFile(apiTemplate)
+	cfg, err := config.ReadStrategyConfigFromFile(apiCfg)
 	if err != nil {
 		return err
 	}
+	cfg.StrategySettings.CustomSettings = nil // strategy params irrelevant for a data fetch
 	cfg.StrategySettings.DisableUSDTracking = true
 	bt, err := backtest.NewBacktesterFromConfigs(cfg, &config.BacktesterConfig{})
 	if err != nil {
