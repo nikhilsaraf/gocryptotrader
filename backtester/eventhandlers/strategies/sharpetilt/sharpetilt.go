@@ -41,9 +41,10 @@ type Strategy struct {
 	prevClose map[string]float64
 	meanRet   map[string]float64
 	varRet    map[string]float64
-	meanGap   map[string]float64
-	varGap    map[string]float64
-	bars      map[string]int
+	meanGap    map[string]float64
+	varGap     map[string]float64
+	prevTarget map[string]float64
+	bars       map[string]int
 }
 
 // Name returns the name of the strategy.
@@ -184,37 +185,42 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		}
 	}
 
-	// Convert scores to target weights (fully invested across winners; if none
-	// qualify, everything stays/moves to cash i.e. all targets are zero).
+	// Convert scores to raw target weights (fully invested across winners; if
+	// none qualify, raw targets are zero i.e. flight to cash).
 	targets := make([]float64, len(assets))
-	if sumScore > 0 {
-		for i := range assets {
-			targets[i] = scores[i] / sumScore
+	for i := range assets {
+		raw := 0.0
+		if sumScore > 0 {
+			raw = scores[i] / sumScore
 		}
+		// EWMA-smooth the target so the allocation drifts toward the signal
+		// rather than snapping to a fresh winner set each 1m bar, which would
+		// churn the book regardless of the drift band.
+		prev := s.prevTarget[assets[i].pair]
+		targets[i] = prev + alpha*(raw-prev)
+		s.prevTarget[assets[i].pair] = targets[i]
 	}
 
+	// A negative Sharpe sets target 0 (handled above via eligibility), so the
+	// position is unwound through the same drift band as every other move. This
+	// still exits a rolling-over asset promptly without churning on every 1m
+	// Sharpe sign-flip (which a band-bypassing forced exit would cause).
 	for i := range assets {
 		a := &assets[i]
 		curWeight := a.baseVal / totalValue
-		switch {
-		case a.sharpe < 0 && a.baseQty > 0:
-			// Forced exit, bypassing the drift band, to bail as a Sharpe rolls over.
-			a.es.SetDirection(order.Sell)
-			a.es.SetSellLimit(decimal.NewFromFloat(a.baseQty))
-			a.es.AppendReasonf("exit: Sharpe %.4f negative", a.sharpe)
-		case math.Abs(curWeight-targets[i]) <= s.driftBand:
+		if math.Abs(curWeight-targets[i]) <= s.driftBand || a.price <= 0 {
 			a.es.AppendReasonf("hold: weight %.3f within band of target %.3f", curWeight, targets[i])
-		default:
-			deltaVal := targets[i]*totalValue - a.baseVal
-			if deltaVal > 0 && a.price > 0 {
-				a.es.SetDirection(order.Buy)
-				a.es.SetBuyLimit(decimal.NewFromFloat(deltaVal / a.price))
-				a.es.AppendReasonf("buy to target %.3f (Sharpe %.4f)", targets[i], a.sharpe)
-			} else if deltaVal < 0 && a.price > 0 {
-				a.es.SetDirection(order.Sell)
-				a.es.SetSellLimit(decimal.NewFromFloat(-deltaVal / a.price))
-				a.es.AppendReasonf("trim to target %.3f (Sharpe %.4f)", targets[i], a.sharpe)
-			}
+			continue
+		}
+		deltaVal := targets[i]*totalValue - a.baseVal
+		if deltaVal > 0 {
+			a.es.SetDirection(order.Buy)
+			a.es.SetBuyLimit(decimal.NewFromFloat(deltaVal / a.price))
+			a.es.AppendReasonf("buy to target %.3f (Sharpe %.4f)", targets[i], a.sharpe)
+		} else {
+			a.es.SetDirection(order.Sell)
+			a.es.SetSellLimit(decimal.NewFromFloat(-deltaVal / a.price))
+			a.es.AppendReasonf("trim to target %.3f (Sharpe %.4f)", targets[i], a.sharpe)
 		}
 	}
 
@@ -285,6 +291,7 @@ func (s *Strategy) lazyInit() {
 		s.varRet = make(map[string]float64)
 		s.meanGap = make(map[string]float64)
 		s.varGap = make(map[string]float64)
+		s.prevTarget = make(map[string]float64)
 		s.bars = make(map[string]int)
 	}
 }
