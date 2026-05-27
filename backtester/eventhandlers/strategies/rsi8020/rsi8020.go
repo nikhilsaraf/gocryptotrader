@@ -26,6 +26,9 @@ const (
 	targetLowKey  = "target-allocation-low"
 	// trendSMAPeriod is the lookback for the simple moving average trend filter
 	trendSMAPeriod = 200
+	// trendBand is the deadband around the SMA (fraction) within which the
+	// trend is treated as neutral, to avoid whipsawing on crossings
+	trendBand = 0.05
 	description   = `RSI strategy that rebalances a single spot pair to a target base-currency allocation: when RSI is oversold it tops the base holding up to the high target (default 80%), and when RSI is overbought it trims the base holding down to the low target (default 20%).`
 )
 
@@ -95,11 +98,12 @@ func (s *Strategy) OnSignal(d data.Handler, f funding.IFundingTransferer, _ port
 		return &es, nil
 	}
 
+	trend := smaTrend(backfilledData, trendSMAPeriod, trendBand)
 	switch {
 	case latestRSIValue.GreaterThanOrEqual(s.rsiHigh):
-		if priceAboveSMA(backfilledData, trendSMAPeriod) {
+		if trend >= 0 {
 			es.SetDirection(order.DoNothing)
-			es.AppendReason("overbought but price above SMA200 uptrend, holding")
+			es.AppendReason("overbought but not in a downtrend, holding")
 			break
 		}
 		es.SetDirection(order.Sell)
@@ -107,9 +111,9 @@ func (s *Strategy) OnSignal(d data.Handler, f funding.IFundingTransferer, _ port
 			return nil, err
 		}
 	case latestRSIValue.LessThanOrEqual(s.rsiLow):
-		if !priceAboveSMA(backfilledData, trendSMAPeriod) {
+		if trend <= 0 {
 			es.SetDirection(order.DoNothing)
-			es.AppendReason("oversold but price below SMA200 downtrend, not catching the knife")
+			es.AppendReason("oversold but not in an uptrend, not catching the knife")
 			break
 		}
 		es.SetDirection(order.Buy)
@@ -117,19 +121,22 @@ func (s *Strategy) OnSignal(d data.Handler, f funding.IFundingTransferer, _ port
 			return nil, err
 		}
 	default:
-		// Neutral RSI: let the trend drive allocation so capital is not left
-		// idle. Hold the high target in an uptrend, the low target otherwise.
-		// setRebalanceLimit no-ops when already at target.
-		if priceAboveSMA(backfilledData, trendSMAPeriod) {
+		// Neutral RSI: let a decisive trend drive allocation so capital is not
+		// left idle. Inside the deadband (trend == 0) hold the current
+		// allocation. setRebalanceLimit no-ops when already at target.
+		switch trend {
+		case 1:
 			es.SetDirection(order.Buy)
 			if err := s.setRebalanceLimit(&es, f, s.targetHigh); err != nil {
 				return nil, err
 			}
-		} else {
+		case -1:
 			es.SetDirection(order.Sell)
 			if err := s.setRebalanceLimit(&es, f, s.targetLow); err != nil {
 				return nil, err
 			}
+		default:
+			es.SetDirection(order.DoNothing)
 		}
 	}
 	es.AppendReasonf("RSI at %v", latestRSIValue)
@@ -269,18 +276,28 @@ func (s *Strategy) SetDefaults() {
 	s.targetLow = decimal.NewFromFloat(0.2)
 }
 
-// priceAboveSMA reports whether the latest close is above the simple moving
-// average of the last period closes. It returns false when there is not yet
-// enough data to form the average, leaving early-period behaviour unchanged.
-func priceAboveSMA(closes []float64, period int) bool {
+// smaTrend classifies the latest close relative to the simple moving average of
+// the last period closes, using a deadband to avoid whipsawing on crossings:
+// +1 when decisively above (uptrend), -1 when decisively below (downtrend), and
+// 0 within the band or before enough data exists to form the average.
+func smaTrend(closes []float64, period int, band float64) int {
 	if len(closes) < period {
-		return false
+		return 0
 	}
 	var sum float64
 	for _, c := range closes[len(closes)-period:] {
 		sum += c
 	}
-	return closes[len(closes)-1] > sum/float64(period)
+	sma := sum / float64(period)
+	price := closes[len(closes)-1]
+	switch {
+	case price > sma*(1+band):
+		return 1
+	case price < sma*(1-band):
+		return -1
+	default:
+		return 0
+	}
 }
 
 // backfillMissingData replaces missing data with the previous candle's data so RSI
