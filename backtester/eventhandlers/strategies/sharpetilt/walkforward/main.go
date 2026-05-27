@@ -35,7 +35,7 @@ const (
 	dbFile       = "sharpetilt_cache.db"
 	exchangeName = "binance"
 	resultsPath  = dir + "/walkforward/walkforward_results.md"
-	dbIntervalS  = int64(60)          // gct stores candle interval in seconds
+	dbIntervalS  = int64(60) // gct stores candle interval in seconds
 )
 
 var pairs = []string{"BTC", "ETH", "DOGE", "XRP", "SOL", "ZEC", "LINK", "AVAX", "USDC", "HBAR"}
@@ -61,9 +61,56 @@ func main() {
 		os.Exit(1)
 	}
 
-	curve := simulate(closes)
-
 	d := func(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
+	out := ""
+
+	// (A) Legacy reproduction: single-band sweep with the hard negative-Sharpe
+	// exclude, walk-forward selection by in-sample Sharpe. This must reproduce
+	// the prior result (chained OOS +11.75%, BTC +5.28%, EW -11.14%) to prove
+	// the generalized implementation has no bug.
+	type fold struct{ trS, trE, teS, teE time.Time }
+	folds := []fold{
+		{d("2025-04-01"), d("2025-04-28"), d("2025-04-29"), d("2025-05-12")},
+		{d("2025-04-15"), d("2025-05-12"), d("2025-05-13"), d("2025-05-26")},
+		{d("2025-04-29"), d("2025-05-26"), d("2025-05-27"), d("2025-06-09")},
+		{d("2025-05-13"), d("2025-06-09"), d("2025-06-10"), d("2025-06-23")},
+		{d("2025-05-27"), d("2025-06-23"), d("2025-06-24"), d("2025-06-30")},
+	}
+	type lc struct {
+		eval, z float64
+		curve   []point
+	}
+	var legacy []lc
+	for _, e := range []float64{15, 30, 60, 180, 1440} {
+		for _, z := range []float64{0.5, 1.0, 1.5, 2.0, 2.5} {
+			legacy = append(legacy, lc{e, z, simulate([]band{{"only", e, z, 1.0}}, true, closes)})
+		}
+	}
+	out += "### (A) Legacy reproduction — single band, excludeNegative=true (must match prior run)\n\n"
+	out += "| Fold | Test | Chosen | TestRet | BTC | EqualWt |\n|---|---|---|---|---|---|\n"
+	wf, btc, ew := 1.0, 1.0, 1.0
+	for fi, fo := range folds {
+		bestI, bestTr := -1, math.Inf(-1)
+		for i := range legacy {
+			if s := windowSharpe(legacy[i].curve, fo.trS, fo.trE); s > bestTr {
+				bestTr, bestI = s, i
+			}
+		}
+		tRet := windowReturn(legacy[bestI].curve, fo.teS, fo.teE)
+		bRet := windowReturn(closes["BTC"], fo.teS, fo.teE) - tradeCost
+		eRet := equalWeightReturn(closes, fo.teS, fo.teE) - tradeCost
+		wf *= 1 + tRet
+		btc *= 1 + bRet
+		ew *= 1 + eRet
+		out += fmt.Sprintf("| F%d | %s..%s | eval=%g/z=%g | %+.2f%% | %+.2f%% | %+.2f%% |\n",
+			fi+1, fo.teS.Format("01-02"), fo.teE.Format("01-02"),
+			legacy[bestI].eval, legacy[bestI].z, tRet*100, bRet*100, eRet*100)
+	}
+	out += fmt.Sprintf("\n**Legacy chained OOS: strategy %+.2f%% · BTC %+.2f%% · equal-weight %+.2f%%** (prior: +11.75 / +5.28 / -11.14)\n\n",
+		(wf-1)*100, (btc-1)*100, (ew-1)*100)
+
+	// (B) New multi-timeframe design (excludeNegative=false).
+	curve := simulate(newBands, false, closes)
 	periods := []struct {
 		name string
 		s, e time.Time
@@ -75,24 +122,20 @@ func main() {
 		{"Jun 01-15", d("2025-06-01"), d("2025-06-15")},
 		{"Jun 16-30", d("2025-06-16"), d("2025-06-30")},
 	}
-
-	out := "Multi-timeframe bands (eval / z-limit / allocation):\n"
-	for _, b := range bands {
+	out += "### (B) New multi-timeframe ensemble — excludeNegative=false\n\n"
+	for _, b := range newBands {
 		out += fmt.Sprintf("- %-6s eval=%gm  z>=%.1f  alloc=%.0f%%\n", b.name, b.eval, b.zlim, b.alloc*100)
 	}
-	out += fmt.Sprintf("(drift band %.1f%%, cost %.3f%%/side, no negative-Sharpe hard exclude)\n\n", driftBand*100, tradeCost*100)
-	out += "| Period | Strategy | BTC (hold) | EqualWt (hold) |\n|---|---|---|---|\n"
+	out += "\n| Period | Strategy | BTC (hold) | EqualWt (hold) |\n|---|---|---|---|\n"
 	for _, p := range periods {
 		out += fmt.Sprintf("| %s | %+.2f%% | %+.2f%% | %+.2f%% |\n",
 			p.name, windowReturn(curve, p.s, p.e)*100,
 			windowReturn(closes["BTC"], p.s, p.e)*100, equalWeightReturn(closes, p.s, p.e)*100)
 	}
 	fS, fE := d("2025-04-01"), d("2025-06-30")
-	sFull := windowReturn(curve, fS, fE)
-	bFull := windowReturn(closes["BTC"], fS, fE) - tradeCost
-	eFull := equalWeightReturn(closes, fS, fE) - tradeCost
-	out += fmt.Sprintf("\n**Full 3 months — strategy %+.2f%% (Sharpe %.2f, final $%.0f) · BTC %+.2f%% · equal-weight %+.2f%%**\n",
-		sFull*100, windowSharpe(curve, fS, fE), last(curve), bFull*100, eFull*100)
+	out += fmt.Sprintf("\n**New full 3 months — strategy %+.2f%% (Sharpe %.2f, final $%.0f) · BTC %+.2f%% · equal-weight %+.2f%%**\n",
+		windowReturn(curve, fS, fE)*100, windowSharpe(curve, fS, fE), last(curve),
+		(windowReturn(closes["BTC"], fS, fE)-tradeCost)*100, (equalWeightReturn(closes, fS, fE)-tradeCost)*100)
 
 	if err := os.WriteFile(resultsPath, []byte(out), 0o644); err != nil {
 		fmt.Println("write:", err)
@@ -108,25 +151,21 @@ func last(p []point) float64 {
 	return p[len(p)-1].v
 }
 
-const driftBand = 0.005  // 0.5%, fixed
+const driftBand = 0.005   // 0.5%, fixed
 const tradeCost = 0.00075 // 0.075%/side ≡ 0.15% round-trip spread
 
-// bands defines the multi-timeframe Kelly-style ensemble. Each band measures
-// each asset's Sharpe over its own EWMA eval window, gates significance with
-// its own z-limit, and controls its own slice of the capital budget:
-//   - z-limit DECREASES with eval length: a noisy short window must clear a
-//     high bar (z>=2.0) to act; a reliable long window acts on weaker signals
-//     (z>=1.0).
-//   - alloc INCREASES with eval length (Kelly: more confidence in the longer
-//     window -> bigger bet) but short/medium still get a real budget so we do
-//     not refrain from sizing up on fast signals.
-// Budgets sum to 1.0 (fully invested when every band has a qualifier);
-// unallocated budget stays in USDT cash. There is no hard negative-Sharpe
-// exclude — allocation is entirely Sharpe/z driven.
-var bands = []struct {
+// band is one timeframe in the ensemble: EWMA eval length (bars), the z-limit
+// its assets must clear, and its slice of the capital budget.
+type band struct {
 	name              string
 	eval, zlim, alloc float64
-}{
+}
+
+// newBands is the multi-timeframe Kelly-style ensemble: z-limit DECREASES with
+// eval length (noisy short windows must clear a higher bar); alloc INCREASES
+// with eval length (Kelly: bigger bet on the more reliable signal). Budgets
+// sum to 1.0; unallocated stays in USDT cash.
+var newBands = []band{
 	{"short", 15, 2.0, 0.20},
 	{"medium", 60, 1.5, 0.30},
 	{"long", 240, 1.0, 0.50},
@@ -140,11 +179,15 @@ func mat(r, c int) [][]float64 {
 	return m
 }
 
-// simulate runs the multi-timeframe sharpetilt allocation rule over the cached
-// closes and returns the portfolio equity curve. Targets from all bands are
-// summed then EWMA-smoothed (with the long band's decay) before a drift-band
-// rebalance with per-side cost. USDT is implicit cash; USDC is a near-cash asset.
-func simulate(closes map[string][]point) []point {
+// simulate runs the generalized sharpetilt allocation rule over the cached
+// closes for an arbitrary band list and returns the portfolio equity curve.
+// When excludeNeg is true a negative-Sharpe asset is hard-excluded from a band
+// (the legacy behaviour); otherwise allocation is purely Sharpe/z driven.
+// Targets from all bands are summed then EWMA-smoothed (last band's decay)
+// before a drift-band rebalance with per-side cost. A single band with
+// alloc=1.0 and excludeNeg=true reproduces the original single-timeframe
+// strategy exactly.
+func simulate(bands []band, excludeNeg bool, closes map[string][]point) []point {
 	na, nb := len(pairs), len(bands)
 	n := len(closes[pairs[0]])
 	alpha := make([]float64, nb)
@@ -214,6 +257,9 @@ func simulate(closes map[string][]point) []point {
 				mg := meanGap[b][a]
 				varGap[b][a] = (1 - alpha[b]) * (varGap[b][a] + alpha[b]*(gap-mg)*(gap-mg))
 				meanGap[b][a] = mg + alpha[b]*(gap-mg)
+				if excludeNeg && sh[a] < 0 {
+					continue
+				}
 				if sd := math.Sqrt(varGap[b][a]); sd > 0 {
 					if z := gap / sd; z > bands[b].zlim {
 						scores[a] = z - bands[b].zlim

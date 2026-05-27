@@ -16,8 +16,9 @@ import (
 
 const (
 	// Name is the strategy name
-	Name         = "sharpetilt"
-	driftBandKey = "drift-band"
+	Name          = "sharpetilt"
+	driftBandKey  = "drift-band"
+	excludeNegKey = "exclude-negative"
 
 	description = `Multi-timeframe, Kelly-style allocator. Each asset's Sharpe is tracked as an EWMA of returns over three eval windows (short/medium/long). Each band over-weights assets whose Sharpe is significantly (z-gated) above the dollar-weighted portfolio Sharpe and controls its own slice of the capital budget — the z-limit decreases and the budget increases with eval length, so reliable long-horizon edges are sized up while fast signals still bet. Allocation is entirely Sharpe/z driven (no hard exclude); a drift band caps turnover. Requires simultaneous processing and exchange-level funding.`
 )
@@ -33,10 +34,12 @@ type band struct {
 	eval, zlim, alloc float64
 }
 
-// bands: z-limit decreases with eval length (noisy short windows must clear a
-// higher significance bar), allocation increases with eval length (more
-// confidence in the slower signal => bigger bet, Kelly-style), summing to 1.0.
-var bands = []band{
+// defaultBands: z-limit decreases with eval length (noisy short windows must
+// clear a higher significance bar), allocation increases with eval length
+// (more confidence in the slower signal => bigger bet, Kelly-style), summing
+// to 1.0. Set s.bands to a single {eval, zlim, alloc: 1.0} band with
+// excludeNegative=true to reproduce the original single-timeframe strategy.
+var defaultBands = []band{
 	{eval: 15, zlim: 2.0, alloc: 0.20},  // short  ~15 bars
 	{eval: 60, zlim: 1.5, alloc: 0.30},  // medium ~60 bars
 	{eval: 240, zlim: 1.0, alloc: 0.50}, // long   ~240 bars
@@ -45,7 +48,9 @@ var bands = []band{
 // Strategy is an implementation of the Handler interface.
 type Strategy struct {
 	base.Strategy
-	driftBand float64
+	bands           []band
+	excludeNegative bool
+	driftBand       float64
 
 	// per-pair state; the EWMA slices are indexed by band.
 	prevClose  map[string]float64
@@ -87,10 +92,10 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		return nil, errNeedTwoAssets
 	}
 	s.lazyInit()
-	nb := len(bands)
+	nb := len(s.bands)
 	alpha := make([]float64, nb)
-	for b := range bands {
-		alpha[b] = 2.0 / (bands[b].eval + 1.0)
+	for b := range s.bands {
+		alpha[b] = 2.0 / (s.bands[b].eval + 1.0)
 	}
 	smooth := alpha[nb-1]
 
@@ -123,7 +128,7 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		}
 		if prev, ok := s.prevClose[pair]; ok && prev > 0 && price > 0 && hasData {
 			r := price/prev - 1
-			for b := range bands {
+			for b := range s.bands {
 				m := s.meanRet[pair][b]
 				s.varRet[pair][b] = (1 - alpha[b]) * (s.varRet[pair][b] + alpha[b]*(r-m)*(r-m))
 				s.meanRet[pair][b] = m + alpha[b]*(r-m)
@@ -157,12 +162,12 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 
 	// Sum significance-gated target weights across all bands.
 	raw := make([]float64, len(assets))
-	for b := range bands {
+	for b := range s.bands {
 		sh := make([]float64, len(assets))
 		valid := make([]bool, len(assets))
 		for i := range assets {
 			st := assets[i]
-			if sd := math.Sqrt(s.varRet[st.pair][b]); float64(s.bars[st.pair]) >= bands[b].eval && sd > 0 {
+			if sd := math.Sqrt(s.varRet[st.pair][b]); float64(s.bars[st.pair]) >= s.bands[b].eval && sd > 0 {
 				sh[i], valid[i] = s.meanRet[st.pair][b]/sd, true
 			}
 		}
@@ -182,16 +187,19 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 			mg := s.meanGap[assets[i].pair][b]
 			s.varGap[assets[i].pair][b] = (1 - alpha[b]) * (s.varGap[assets[i].pair][b] + alpha[b]*(gap-mg)*(gap-mg))
 			s.meanGap[assets[i].pair][b] = mg + alpha[b]*(gap-mg)
+			if s.excludeNegative && sh[i] < 0 {
+				continue
+			}
 			if sd := math.Sqrt(s.varGap[assets[i].pair][b]); sd > 0 {
-				if z := gap / sd; z > bands[b].zlim {
-					scores[i] = z - bands[b].zlim
+				if z := gap / sd; z > s.bands[b].zlim {
+					scores[i] = z - s.bands[b].zlim
 					sum += scores[i]
 				}
 			}
 		}
 		if sum > 0 {
 			for i := range assets {
-				raw[i] += bands[b].alloc * scores[i] / sum
+				raw[i] += s.bands[b].alloc * scores[i] / sum
 			}
 		}
 	}
@@ -250,6 +258,8 @@ func (s *Strategy) SetCustomSettings(customSettings map[string]any) error {
 				return fmt.Errorf("%w drift-band must be in [0,1]: %v", base.ErrInvalidCustomSettings, v)
 			}
 			s.driftBand = f
+		case excludeNegKey:
+			s.excludeNegative = f != 0
 		default:
 			return fmt.Errorf("%w unrecognised custom setting key %v with value %v", base.ErrInvalidCustomSettings, k, v)
 		}
@@ -259,6 +269,8 @@ func (s *Strategy) SetCustomSettings(customSettings map[string]any) error {
 
 // SetDefaults sets the custom settings to their default values.
 func (s *Strategy) SetDefaults() {
+	s.bands = defaultBands
+	s.excludeNegative = false
 	s.driftBand = 0.005
 	s.lazyInit()
 }
