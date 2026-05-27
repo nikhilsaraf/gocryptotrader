@@ -121,18 +121,10 @@ func (s *Strategy) OnSignal(d data.Handler, f funding.IFundingTransferer, _ port
 			return nil, err
 		}
 	default:
-		// Neutral RSI: deploy idle cash into a decisive uptrend, but never
-		// de-risk here. Trend-following sells lag BTC's sharp recoveries and
-		// cost more than they protect; selling is left to RSI-overbought in a
-		// confirmed downtrend. setRebalanceLimit no-ops when already at target.
-		if trend == 1 {
-			es.SetDirection(order.Buy)
-			if err := s.setRebalanceLimit(&es, f, s.targetHigh); err != nil {
-				return nil, err
-			}
-		} else {
-			es.SetDirection(order.DoNothing)
-		}
+		// Neutral RSI: hold. Deploying at confirmed-uptrend prices proved worse
+		// than waiting for an RSI-oversold dip within the uptrend, which buys
+		// the same exposure at a materially better price.
+		es.SetDirection(order.DoNothing)
 	}
 	es.AppendReasonf("RSI at %v", latestRSIValue)
 
