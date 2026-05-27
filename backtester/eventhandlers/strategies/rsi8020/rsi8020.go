@@ -117,7 +117,20 @@ func (s *Strategy) OnSignal(d data.Handler, f funding.IFundingTransferer, _ port
 			return nil, err
 		}
 	default:
-		es.SetDirection(order.DoNothing)
+		// Neutral RSI: let the trend drive allocation so capital is not left
+		// idle. Hold the high target in an uptrend, the low target otherwise.
+		// setRebalanceLimit no-ops when already at target.
+		if priceAboveSMA(backfilledData, trendSMAPeriod) {
+			es.SetDirection(order.Buy)
+			if err := s.setRebalanceLimit(&es, f, s.targetHigh); err != nil {
+				return nil, err
+			}
+		} else {
+			es.SetDirection(order.Sell)
+			if err := s.setRebalanceLimit(&es, f, s.targetLow); err != nil {
+				return nil, err
+			}
+		}
 	}
 	es.AppendReasonf("RSI at %v", latestRSIValue)
 
