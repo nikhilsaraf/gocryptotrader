@@ -24,6 +24,8 @@ const (
 	rsiHighKey    = "rsi-high"
 	targetHighKey = "target-allocation-high"
 	targetLowKey  = "target-allocation-low"
+	// trendSMAPeriod is the lookback for the simple moving average trend filter
+	trendSMAPeriod = 200
 	description   = `RSI strategy that rebalances a single spot pair to a target base-currency allocation: when RSI is oversold it tops the base holding up to the high target (default 80%), and when RSI is overbought it trims the base holding down to the low target (default 20%).`
 )
 
@@ -95,6 +97,11 @@ func (s *Strategy) OnSignal(d data.Handler, f funding.IFundingTransferer, _ port
 
 	switch {
 	case latestRSIValue.GreaterThanOrEqual(s.rsiHigh):
+		if priceAboveSMA(backfilledData, trendSMAPeriod) {
+			es.SetDirection(order.DoNothing)
+			es.AppendReason("overbought but price above SMA200 uptrend, holding")
+			break
+		}
 		es.SetDirection(order.Sell)
 		if err := s.setRebalanceLimit(&es, f, s.targetLow); err != nil {
 			return nil, err
@@ -242,6 +249,20 @@ func (s *Strategy) SetDefaults() {
 	s.rsiPeriod = decimal.NewFromInt(14)
 	s.targetHigh = decimal.NewFromFloat(0.8)
 	s.targetLow = decimal.NewFromFloat(0.2)
+}
+
+// priceAboveSMA reports whether the latest close is above the simple moving
+// average of the last period closes. It returns false when there is not yet
+// enough data to form the average, leaving early-period behaviour unchanged.
+func priceAboveSMA(closes []float64, period int) bool {
+	if len(closes) < period {
+		return false
+	}
+	var sum float64
+	for _, c := range closes[len(closes)-period:] {
+		sum += c
+	}
+	return closes[len(closes)-1] > sum/float64(period)
 }
 
 // backfillMissingData replaces missing data with the previous candle's data so RSI
