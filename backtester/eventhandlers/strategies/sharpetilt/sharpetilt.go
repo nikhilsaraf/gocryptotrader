@@ -19,7 +19,7 @@ const (
 	Name         = "sharpetilt"
 	driftBandKey = "drift-band"
 
-	description = `Multi-timeframe, Kelly-style allocator. Each asset's Sharpe is tracked as an EWMA of returns over three eval windows (short/medium/long). Each band over-weights assets whose Sharpe is significantly (z-gated) above the dollar-weighted portfolio Sharpe and controls its own slice of the capital budget — the z-limit decreases and the budget increases with eval length, so reliable long-horizon edges are sized up while fast signals still bet. Allocation is entirely Sharpe/z driven (no hard exclude); a drift band caps turnover. Requires simultaneous processing and exchange-level funding.`
+	description = `Multi-signal, risk-adjusted cross-sectional allocator. Each band scores assets by an indicator (Sharpe, Sortino, RSI, SMA or EMA distance — momentum or reversion) over an EWMA/rolling window, gates significance via a z-score vs the dollar-weighted portfolio signal, and distributes its budget across qualifiers. Bands are summed and EWMA-smoothed; a per-band cash gate, a buy-side edge>N*cost gate and a drift band control turnover. The default is the validated SMA momentum+reversion "straddle". Requires simultaneous processing and exchange-level funding.`
 )
 
 var (
@@ -27,39 +27,48 @@ var (
 	errNeedTwoAssets    = errors.New("sharpetilt requires at least two currencies")
 )
 
-// band is one timeframe in the ensemble: its EWMA eval length (in bars), the
-// z-limit its assets must clear to be allocated, its share of the budget, and
-// whether a negative Sharpe hard-excludes the asset from this band (per-band so
-// e.g. only the long band exits on a negative Sharpe).
+// band is one signal in the ensemble. kind in {sharpe,sortino,rsi,sma,ema};
+// dir +1 = momentum, -1 = reversion (ignored by sharpe/sortino); period in
+// bars; zlim is the significance gate; alloc is the band's budget share;
+// excludeNeg drops an asset from the band when its signal is negative.
 type band struct {
-	eval, zlim, alloc float64
-	excludeNeg        bool
+	kind       string
+	period     int
+	dir        int
+	zlim       float64
+	alloc      float64
+	excludeNeg bool
 }
 
-// defaultBands: z-limit decreases with eval length (noisy short windows must
-// clear a higher significance bar), allocation increases with eval length
-// (more confidence in the slower signal => bigger bet, Kelly-style), summing
-// to 1.0. Set s.bands to a single {eval, zlim, alloc: 1.0} band with
-// excludeNegative=true to reproduce the original single-timeframe strategy.
+// defaultBands is the validated SMA momentum+reversion straddle (3-day window,
+// strict z, 50/50) — the highest risk-adjusted config from the combine sweep.
 var defaultBands = []band{
-	{eval: 15, zlim: 2.0, alloc: 0.20},  // short  ~15 bars
-	{eval: 60, zlim: 1.5, alloc: 0.30},  // medium ~60 bars
-	{eval: 240, zlim: 1.0, alloc: 0.50}, // long   ~240 bars
+	{kind: "sma", period: 4320, dir: +1, zlim: 2.5, alloc: 0.5},
+	{kind: "sma", period: 4320, dir: -1, zlim: 2.5, alloc: 0.5},
+}
+
+// bandState holds per-asset incremental indicator + z-gap state for one band.
+type bandState struct {
+	meanRet, varRet  float64   // sharpe/sortino
+	ema              float64   // ema
+	emaInit          bool      //
+	win              []float64 // sma rolling window
+	winSum           float64   //
+	avgGain, avgLoss float64   // rsi (Wilder)
+	meanGap, varGap  float64   // z-gap stats
 }
 
 // Strategy is an implementation of the Handler interface.
 type Strategy struct {
 	base.Strategy
 	bands     []band
+	cashGate  bool
+	edgeMult  float64
 	driftBand float64
 
-	// per-pair state; the EWMA slices are indexed by band.
 	prevClose  map[string]float64
 	bars       map[string]int
-	meanRet    map[string][]float64
-	varRet     map[string][]float64
-	meanGap    map[string][]float64
-	varGap     map[string][]float64
+	st         map[string][]bandState // per pair, indexed by band
 	prevTarget map[string]float64
 }
 
@@ -83,22 +92,28 @@ type asset struct {
 	price   float64
 	baseQty float64
 	baseVal float64
+	sig     []float64 // per-band signal value (NaN until warm)
 }
 
-// OnSimultaneousSignals tracks each asset's EWMA Sharpe across the eval bands,
-// builds significance-gated target weights from every band, EWMA-smooths them
-// (long band decay), and rebalances toward them through the drift band.
+// OnSimultaneousSignals updates each band's indicator + z-gap state, builds
+// significance-gated target weights summed across bands, EWMA-smooths them, and
+// rebalances through the drift + edge gates.
 func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTransferer, _ portfolio.Handler) ([]signal.Event, error) {
 	if len(d) < 2 {
 		return nil, errNeedTwoAssets
 	}
 	s.lazyInit()
 	nb := len(s.bands)
+	roundTrip := 2 * 0.00075
 	alpha := make([]float64, nb)
+	maxPeriod := 1
 	for b := range s.bands {
-		alpha[b] = 2.0 / (s.bands[b].eval + 1.0)
+		alpha[b] = 2.0 / (float64(s.bands[b].period) + 1.0)
+		if s.bands[b].period > maxPeriod {
+			maxPeriod = s.bands[b].period
+		}
 	}
-	smooth := alpha[nb-1]
+	smooth := 2.0 / (float64(maxPeriod) + 1.0)
 
 	assets := make([]asset, 0, len(d))
 	var quoteAvailable, totalValue float64
@@ -116,30 +131,27 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		es.SetDirection(order.DoNothing)
 		pair := es.Pair().String()
 		price := latest.GetClosePrice().InexactFloat64()
-
 		hasData, err := d[i].HasDataAtTime(latest.GetTime())
 		if err != nil {
 			return nil, err
 		}
-		if s.meanRet[pair] == nil {
-			s.meanRet[pair] = make([]float64, nb)
-			s.varRet[pair] = make([]float64, nb)
-			s.meanGap[pair] = make([]float64, nb)
-			s.varGap[pair] = make([]float64, nb)
+		if s.st[pair] == nil {
+			s.st[pair] = make([]bandState, nb)
 		}
+		var ret float64
+		haveRet := false
 		if prev, ok := s.prevClose[pair]; ok && prev > 0 && price > 0 && hasData {
-			r := price/prev - 1
-			for b := range s.bands {
-				m := s.meanRet[pair][b]
-				s.varRet[pair][b] = (1 - alpha[b]) * (s.varRet[pair][b] + alpha[b]*(r-m)*(r-m))
-				s.meanRet[pair][b] = m + alpha[b]*(r-m)
-			}
+			ret = price/prev - 1
+			haveRet = true
 			s.bars[pair]++
+		}
+		sig := make([]float64, nb)
+		for b := range s.bands {
+			sig[b] = s.updateSignal(&s.st[pair][b], s.bands[b], alpha[b], price, ret, haveRet, s.bars[pair])
 		}
 		if hasData && price > 0 {
 			s.prevClose[pair] = price
 		}
-
 		funds, err := f.GetFundingForEvent(&es)
 		if err != nil {
 			return nil, err
@@ -149,7 +161,7 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 			return nil, err
 		}
 		baseQty := reader.BaseAvailable().InexactFloat64()
-		assets = append(assets, asset{es: &es, pair: pair, price: price, baseQty: baseQty, baseVal: baseQty * price})
+		assets = append(assets, asset{es: &es, pair: pair, price: price, baseQty: baseQty, baseVal: baseQty * price, sig: sig})
 		totalValue += baseQty * price
 		if !haveQuote {
 			quoteAvailable = reader.QuoteAvailable().InexactFloat64()
@@ -161,37 +173,42 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		return collect(assets), nil
 	}
 
-	// Sum significance-gated target weights across all bands.
 	raw := make([]float64, len(assets))
+	conv := make([]float64, len(assets))
 	for b := range s.bands {
-		sh := make([]float64, len(assets))
-		valid := make([]bool, len(assets))
+		var meanSig, wSig float64
+		var nv int
 		for i := range assets {
-			st := assets[i]
-			if sd := math.Sqrt(s.varRet[st.pair][b]); float64(s.bars[st.pair]) >= s.bands[b].eval && sd > 0 {
-				sh[i], valid[i] = s.meanRet[st.pair][b]/sd, true
+			v := assets[i].sig[b]
+			if math.IsNaN(v) {
+				continue
 			}
+			meanSig += v
+			nv++
+			wSig += (assets[i].baseVal / totalValue) * v
 		}
-		var pSharpe float64
-		for i := range assets {
-			if valid[i] {
-				pSharpe += (assets[i].baseVal / totalValue) * sh[i]
-			}
+		if nv > 0 {
+			meanSig /= float64(nv)
+		}
+		if s.cashGate && (nv == 0 || meanSig <= 0) {
+			continue
 		}
 		scores := make([]float64, len(assets))
 		var sum float64
 		for i := range assets {
-			if !valid[i] {
+			v := assets[i].sig[b]
+			if math.IsNaN(v) {
 				continue
 			}
-			gap := sh[i] - pSharpe
-			mg := s.meanGap[assets[i].pair][b]
-			s.varGap[assets[i].pair][b] = (1 - alpha[b]) * (s.varGap[assets[i].pair][b] + alpha[b]*(gap-mg)*(gap-mg))
-			s.meanGap[assets[i].pair][b] = mg + alpha[b]*(gap-mg)
-			if s.bands[b].excludeNeg && sh[i] < 0 {
+			gap := v - wSig
+			stt := &s.st[assets[i].pair][b]
+			mg := stt.meanGap
+			stt.varGap = (1 - alpha[b]) * (stt.varGap + alpha[b]*(gap-mg)*(gap-mg))
+			stt.meanGap = mg + alpha[b]*(gap-mg)
+			if s.bands[b].excludeNeg && v < 0 {
 				continue
 			}
-			if sd := math.Sqrt(s.varGap[assets[i].pair][b]); sd > 0 {
+			if sd := math.Sqrt(stt.varGap); sd > 0 {
 				if z := gap / sd; z > s.bands[b].zlim {
 					scores[i] = z - s.bands[b].zlim
 					sum += scores[i]
@@ -201,6 +218,7 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		if sum > 0 {
 			for i := range assets {
 				raw[i] += s.bands[b].alloc * scores[i] / sum
+				conv[i] += s.bands[b].alloc * scores[i]
 			}
 		}
 	}
@@ -209,25 +227,100 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		a := &assets[i]
 		target := s.prevTarget[a.pair] + smooth*(raw[i]-s.prevTarget[a.pair])
 		s.prevTarget[a.pair] = target
-		if a.price <= 0 || math.Abs(a.baseVal/totalValue-target) <= s.driftBand {
+		if a.price <= 0 {
 			continue
 		}
-		deltaVal := target*totalValue - a.baseVal
-		if deltaVal > 0 {
-			a.es.SetDirection(order.Buy)
-			a.es.SetBuyLimit(decimal.NewFromFloat(deltaVal / a.price))
-			a.es.AppendReasonf("buy to target %.3f", target)
-		} else {
-			a.es.SetDirection(order.Sell)
-			a.es.SetSellLimit(decimal.NewFromFloat(-deltaVal / a.price))
-			a.es.AppendReasonf("trim to target %.3f", target)
+		cur := a.baseVal / totalValue
+		dw := target - cur
+		if math.Abs(dw) <= s.driftBand {
+			continue
 		}
+		if dw < 0 { // de-risk: never edge-gated
+			a.es.SetDirection(order.Sell)
+			a.es.SetSellLimit(decimal.NewFromFloat(-dw * totalValue / a.price))
+			a.es.AppendReasonf("trim to %.3f", target)
+			continue
+		}
+		if dw*conv[i] <= s.edgeMult*roundTrip { // buy edge gate
+			continue
+		}
+		a.es.SetDirection(order.Buy)
+		a.es.SetBuyLimit(decimal.NewFromFloat(dw * totalValue / a.price))
+		a.es.AppendReasonf("buy to %.3f", target)
 	}
 	return collect(assets), nil
 }
 
-// collect orders signals so sells are processed before buys, freeing shared
-// quote funds for buys under exchange-level funding.
+// updateSignal advances one band's indicator state for an asset and returns the
+// centred signal (>0 bullish), or NaN until the period has warmed up.
+func (s *Strategy) updateSignal(st *bandState, b band, alpha, price, ret float64, haveRet bool, bars int) float64 {
+	switch b.kind {
+	case "sharpe", "sortino":
+		if haveRet {
+			pm := st.meanRet
+			if b.kind == "sortino" {
+				dn := 0.0
+				if ret < 0 {
+					dn = ret
+				}
+				st.varRet = (1 - alpha) * (st.varRet + alpha*dn*dn)
+			} else {
+				st.varRet = (1 - alpha) * (st.varRet + alpha*(ret-pm)*(ret-pm))
+			}
+			st.meanRet = pm + alpha*(ret-pm)
+		}
+		if bars >= b.period {
+			if sd := math.Sqrt(st.varRet); sd > 0 {
+				return st.meanRet / sd
+			}
+		}
+	case "ema":
+		if !st.emaInit && price > 0 {
+			st.ema, st.emaInit = price, true
+		} else if price > 0 {
+			st.ema += alpha * (price - st.ema)
+		}
+		if bars >= b.period && st.ema > 0 {
+			return float64(b.dir) * (price/st.ema - 1)
+		}
+	case "sma":
+		st.win = append(st.win, price)
+		st.winSum += price
+		if len(st.win) > b.period {
+			st.winSum -= st.win[0]
+			st.win = st.win[1:]
+		}
+		if len(st.win) >= b.period {
+			sma := st.winSum / float64(b.period)
+			if sma > 0 {
+				return float64(b.dir) * (price/sma - 1)
+			}
+		}
+	case "rsi":
+		if haveRet {
+			g, l := 0.0, 0.0
+			if ret > 0 {
+				g = ret
+			} else {
+				l = -ret
+			}
+			wa := 1.0 / float64(b.period)
+			st.avgGain += wa * (g - st.avgGain)
+			st.avgLoss += wa * (l - st.avgLoss)
+		}
+		if bars >= b.period {
+			rsi := 100.0
+			if st.avgLoss > 0 {
+				rsi = 100 - 100/(1+st.avgGain/st.avgLoss)
+			}
+			return float64(b.dir) * (rsi - 50)
+		}
+	}
+	return math.NaN()
+}
+
+// collect orders signals so sells are processed before buys (frees shared quote
+// funds for buys under exchange-level funding).
 func collect(assets []asset) []signal.Event {
 	resp := make([]signal.Event, 0, len(assets))
 	for _, want := range []order.Side{order.Sell, order.Buy} {
@@ -245,8 +338,8 @@ func collect(assets []asset) []signal.Event {
 	return resp
 }
 
-// SetCustomSettings allows tuning the drift band. The eval bands, z-limits and
-// allocations are fixed in code.
+// SetCustomSettings allows tuning the drift band. Bands, cash gate and edge
+// multiplier are configured in code (SetDefaults) for now.
 func (s *Strategy) SetCustomSettings(customSettings map[string]any) error {
 	for k, v := range customSettings {
 		f, ok := v.(float64)
@@ -266,9 +359,11 @@ func (s *Strategy) SetCustomSettings(customSettings map[string]any) error {
 	return nil
 }
 
-// SetDefaults sets the custom settings to their default values.
+// SetDefaults sets the strategy to the validated SMA straddle defaults.
 func (s *Strategy) SetDefaults() {
 	s.bands = defaultBands
+	s.cashGate = false
+	s.edgeMult = 8
 	s.driftBand = 0.005
 	s.lazyInit()
 }
@@ -277,10 +372,7 @@ func (s *Strategy) lazyInit() {
 	if s.prevClose == nil {
 		s.prevClose = make(map[string]float64)
 		s.bars = make(map[string]int)
-		s.meanRet = make(map[string][]float64)
-		s.varRet = make(map[string][]float64)
-		s.meanGap = make(map[string][]float64)
-		s.varGap = make(map[string][]float64)
+		s.st = make(map[string][]bandState)
 		s.prevTarget = make(map[string]float64)
 	}
 }
