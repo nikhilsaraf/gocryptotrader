@@ -16,9 +16,8 @@ import (
 
 const (
 	// Name is the strategy name
-	Name          = "sharpetilt"
-	driftBandKey  = "drift-band"
-	excludeNegKey = "exclude-negative"
+	Name         = "sharpetilt"
+	driftBandKey = "drift-band"
 
 	description = `Multi-timeframe, Kelly-style allocator. Each asset's Sharpe is tracked as an EWMA of returns over three eval windows (short/medium/long). Each band over-weights assets whose Sharpe is significantly (z-gated) above the dollar-weighted portfolio Sharpe and controls its own slice of the capital budget — the z-limit decreases and the budget increases with eval length, so reliable long-horizon edges are sized up while fast signals still bet. Allocation is entirely Sharpe/z driven (no hard exclude); a drift band caps turnover. Requires simultaneous processing and exchange-level funding.`
 )
@@ -29,9 +28,12 @@ var (
 )
 
 // band is one timeframe in the ensemble: its EWMA eval length (in bars), the
-// z-limit its assets must clear to be allocated, and its share of the budget.
+// z-limit its assets must clear to be allocated, its share of the budget, and
+// whether a negative Sharpe hard-excludes the asset from this band (per-band so
+// e.g. only the long band exits on a negative Sharpe).
 type band struct {
 	eval, zlim, alloc float64
+	excludeNeg        bool
 }
 
 // defaultBands: z-limit decreases with eval length (noisy short windows must
@@ -48,9 +50,8 @@ var defaultBands = []band{
 // Strategy is an implementation of the Handler interface.
 type Strategy struct {
 	base.Strategy
-	bands           []band
-	excludeNegative bool
-	driftBand       float64
+	bands     []band
+	driftBand float64
 
 	// per-pair state; the EWMA slices are indexed by band.
 	prevClose  map[string]float64
@@ -187,7 +188,7 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 			mg := s.meanGap[assets[i].pair][b]
 			s.varGap[assets[i].pair][b] = (1 - alpha[b]) * (s.varGap[assets[i].pair][b] + alpha[b]*(gap-mg)*(gap-mg))
 			s.meanGap[assets[i].pair][b] = mg + alpha[b]*(gap-mg)
-			if s.excludeNegative && sh[i] < 0 {
+			if s.bands[b].excludeNeg && sh[i] < 0 {
 				continue
 			}
 			if sd := math.Sqrt(s.varGap[assets[i].pair][b]); sd > 0 {
@@ -258,8 +259,6 @@ func (s *Strategy) SetCustomSettings(customSettings map[string]any) error {
 				return fmt.Errorf("%w drift-band must be in [0,1]: %v", base.ErrInvalidCustomSettings, v)
 			}
 			s.driftBand = f
-		case excludeNegKey:
-			s.excludeNegative = f != 0
 		default:
 			return fmt.Errorf("%w unrecognised custom setting key %v with value %v", base.ErrInvalidCustomSettings, k, v)
 		}
@@ -270,7 +269,6 @@ func (s *Strategy) SetCustomSettings(customSettings map[string]any) error {
 // SetDefaults sets the custom settings to their default values.
 func (s *Strategy) SetDefaults() {
 	s.bands = defaultBands
-	s.excludeNegative = false
 	s.driftBand = 0.005
 	s.lazyInit()
 }

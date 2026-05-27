@@ -1,16 +1,17 @@
-// Command walkforward runs a walk-forward backtest of the sharpetilt strategy.
-// It fetches 1m candles for the universe once into a local sqlite cache, then
-// runs every (eval-period, z-threshold) combination offline over the full
-// window, slices each equity curve into train/test folds, picks the best
-// combo per fold by in-sample Sharpe, and scores it out-of-sample against two
-// benchmarks (100% BTC and equal-weight buy-and-hold).
+// Command walkforward brute-forces the sharpetilt hyperparameter space over a
+// one-month scoring window (with warmup) using the cached 1m candles, and
+// reports the top and bottom performers. Each config is up to three bands; per
+// band we vary eval period, z-limit and a per-band excludeNegative flag, plus
+// an allocation profile across the bands. Runs are parallelised across cores.
 package main
 
 import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/thrasher-corp/gocryptotrader/backtester/common"
@@ -34,15 +35,36 @@ const (
 	dbDir        = "/tmp"
 	dbFile       = "sharpetilt_cache.db"
 	exchangeName = "binance"
-	resultsPath  = dir + "/walkforward/walkforward_results.md"
-	dbIntervalS  = int64(60) // gct stores candle interval in seconds
+	resultsPath  = dir + "/walkforward/sweep_results.md"
+	dbIntervalS  = int64(60)
+	driftBand    = 0.005
+	tradeCost    = 0.00075
 )
 
 var pairs = []string{"BTC", "ETH", "DOGE", "XRP", "SOL", "ZEC", "LINK", "AVAX", "USDC", "HBAR"}
 
+// search dimensions
+var (
+	evalOpts  = []float64{15, 30, 60, 180, 1440, 4320}
+	zOpts     = []float64{0.5, 1.0, 1.5, 2.0, 2.5}
+	excOpts   = []bool{false, true}
+	allocProf = []string{"equal", "incr", "decr"}
+)
+
 type point struct {
 	t time.Time
 	v float64
+}
+
+type band struct {
+	eval, zlim, alloc float64
+	excludeNeg        bool
+}
+
+type result struct {
+	desc   string
+	ret    float64
+	sharpe float64
 }
 
 func main() {
@@ -55,147 +77,199 @@ func main() {
 		fmt.Println("ensureData:", err)
 		os.Exit(1)
 	}
-	closes, err := loadCloses()
+	full, err := loadCloses()
 	if err != nil {
 		fmt.Println("loadCloses:", err)
 		os.Exit(1)
 	}
-
 	d := func(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
-	out := ""
+	simS, simE := d("2025-05-20"), d("2025-06-30") // includes warmup for the 4320-bar (3-day) band
+	scoreS, scoreE := d("2025-06-01"), d("2025-06-30")
+	closes := sliceCloses(full, simS, simE)
 
-	// (A) Legacy reproduction: single-band sweep with the hard negative-Sharpe
-	// exclude, walk-forward selection by in-sample Sharpe. This must reproduce
-	// the prior result (chained OOS +11.75%, BTC +5.28%, EW -11.14%) to prove
-	// the generalized implementation has no bug.
-	type fold struct{ trS, trE, teS, teE time.Time }
-	folds := []fold{
-		{d("2025-04-01"), d("2025-04-28"), d("2025-04-29"), d("2025-05-12")},
-		{d("2025-04-15"), d("2025-05-12"), d("2025-05-13"), d("2025-05-26")},
-		{d("2025-04-29"), d("2025-05-26"), d("2025-05-27"), d("2025-06-09")},
-		{d("2025-05-13"), d("2025-06-09"), d("2025-06-10"), d("2025-06-23")},
-		{d("2025-05-27"), d("2025-06-23"), d("2025-06-24"), d("2025-06-30")},
-	}
-	type lc struct {
-		eval, z float64
-		curve   []point
-	}
-	var legacy []lc
-	for _, e := range []float64{15, 30, 60, 180, 1440} {
-		for _, z := range []float64{0.5, 1.0, 1.5, 2.0, 2.5} {
-			legacy = append(legacy, lc{e, z, simulate([]band{{"only", e, z, 1.0}}, true, closes)})
-		}
-	}
-	out += "### (A) Legacy reproduction — single band, excludeNegative=true (must match prior run)\n\n"
-	out += "| Fold | Test | Chosen | TestRet | BTC | EqualWt |\n|---|---|---|---|---|---|\n"
-	wf, btc, ew := 1.0, 1.0, 1.0
-	for fi, fo := range folds {
-		bestI, bestTr := -1, math.Inf(-1)
-		for i := range legacy {
-			if s := windowSharpe(legacy[i].curve, fo.trS, fo.trE); s > bestTr {
-				bestTr, bestI = s, i
+	configs := genConfigs()
+	fmt.Fprintf(os.Stderr, "configs: %d, cores: %d\n", len(configs), runtime.NumCPU())
+
+	results := make([]result, len(configs))
+	var wg sync.WaitGroup
+	jobs := make(chan int, len(configs))
+	worker := func() {
+		defer wg.Done()
+		for idx := range jobs {
+			curve := simulate(configs[idx].bands, closes)
+			results[idx] = result{
+				desc:   configs[idx].desc,
+				ret:    windowReturn(curve, scoreS, scoreE),
+				sharpe: windowSharpe(curve, scoreS, scoreE),
 			}
 		}
-		tRet := windowReturn(legacy[bestI].curve, fo.teS, fo.teE)
-		bRet := windowReturn(closes["BTC"], fo.teS, fo.teE) - tradeCost
-		eRet := equalWeightReturn(closes, fo.teS, fo.teE) - tradeCost
-		wf *= 1 + tRet
-		btc *= 1 + bRet
-		ew *= 1 + eRet
-		out += fmt.Sprintf("| F%d | %s..%s | eval=%g/z=%g | %+.2f%% | %+.2f%% | %+.2f%% |\n",
-			fi+1, fo.teS.Format("01-02"), fo.teE.Format("01-02"),
-			legacy[bestI].eval, legacy[bestI].z, tRet*100, bRet*100, eRet*100)
 	}
-	out += fmt.Sprintf("\n**Legacy chained OOS: strategy %+.2f%% · BTC %+.2f%% · equal-weight %+.2f%%** (prior: +11.75 / +5.28 / -11.14)\n\n",
-		(wf-1)*100, (btc-1)*100, (ew-1)*100)
+	for range runtime.NumCPU() {
+		wg.Add(1)
+		go worker()
+	}
+	for i := range configs {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
 
-	// (B) New multi-timeframe design (excludeNegative=false).
-	curve := simulate(newBands, false, closes)
-	periods := []struct {
-		name string
-		s, e time.Time
-	}{
-		{"Apr 01-15", d("2025-04-01"), d("2025-04-15")},
-		{"Apr 15-30", d("2025-04-15"), d("2025-04-30")},
-		{"May 01-15", d("2025-05-01"), d("2025-05-15")},
-		{"May 15-31", d("2025-05-15"), d("2025-05-31")},
-		{"Jun 01-15", d("2025-06-01"), d("2025-06-15")},
-		{"Jun 16-30", d("2025-06-16"), d("2025-06-30")},
+	sort.Slice(results, func(i, j int) bool { return results[i].ret > results[j].ret })
+
+	btc := windowReturn(closes["BTC"], scoreS, scoreE) - tradeCost
+	ew := equalWeightReturn(closes, scoreS, scoreE) - tradeCost
+
+	out := fmt.Sprintf("# sharpetilt brute-force sweep — scoring window 2025-06-01..06-30 (1m)\n\n")
+	out += fmt.Sprintf("Configs evaluated: **%d**. Benchmarks over window: BTC %+.2f%%, equal-weight %+.2f%%.\n", len(configs), btc*100, ew*100)
+	out += "Ranked by total return over the scoring month (Sharpe shown alongside).\n\n"
+	out += "## Top 5\n\n| Rank | Return | Sharpe | Config |\n|---|---|---|---|\n"
+	for i := 0; i < 5 && i < len(results); i++ {
+		out += fmt.Sprintf("| %d | %+.2f%% | %.2f | %s |\n", i+1, results[i].ret*100, results[i].sharpe, results[i].desc)
 	}
-	out += "### (B) New multi-timeframe ensemble — excludeNegative=false\n\n"
-	for _, b := range newBands {
-		out += fmt.Sprintf("- %-6s eval=%gm  z>=%.1f  alloc=%.0f%%\n", b.name, b.eval, b.zlim, b.alloc*100)
+	out += "\n## Bottom 5\n\n| Rank | Return | Sharpe | Config |\n|---|---|---|---|\n"
+	for i := 0; i < 5 && i < len(results); i++ {
+		r := results[len(results)-1-i]
+		out += fmt.Sprintf("| %d | %+.2f%% | %.2f | %s |\n", i+1, r.ret*100, r.sharpe, r.desc)
 	}
-	out += "\n| Period | Strategy | BTC (hold) | EqualWt (hold) |\n|---|---|---|---|\n"
-	for _, p := range periods {
-		out += fmt.Sprintf("| %s | %+.2f%% | %+.2f%% | %+.2f%% |\n",
-			p.name, windowReturn(curve, p.s, p.e)*100,
-			windowReturn(closes["BTC"], p.s, p.e)*100, equalWeightReturn(closes, p.s, p.e)*100)
-	}
-	fS, fE := d("2025-04-01"), d("2025-06-30")
-	out += fmt.Sprintf("\n**New full 3 months — strategy %+.2f%% (Sharpe %.2f, final $%.0f) · BTC %+.2f%% · equal-weight %+.2f%%**\n",
-		windowReturn(curve, fS, fE)*100, windowSharpe(curve, fS, fE), last(curve),
-		(windowReturn(closes["BTC"], fS, fE)-tradeCost)*100, (equalWeightReturn(closes, fS, fE)-tradeCost)*100)
 
 	if err := os.WriteFile(resultsPath, []byte(out), 0o644); err != nil {
 		fmt.Println("write:", err)
 	}
 	fmt.Print(out)
-	fmt.Println("WF_DONE")
+	fmt.Println("SWEEP_DONE")
 }
 
-func last(p []point) float64 {
-	if len(p) == 0 {
-		return 0
+type cfg struct {
+	bands []band
+	desc  string
+}
+
+// genConfigs enumerates the full search space: 1-3 bands with distinct eval
+// periods (ordered short->long), each band's z-limit and excludeNeg varied
+// independently, and an allocation profile across bands.
+func genConfigs() []cfg {
+	var out []cfg
+	// 1 band
+	for _, e := range evalOpts {
+		for _, z := range zOpts {
+			for _, x := range excOpts {
+				b := band{eval: e, zlim: z, alloc: 1, excludeNeg: x}
+				out = append(out, cfg{[]band{b}, descBands([]band{b}, "single")})
+			}
+		}
 	}
-	return p[len(p)-1].v
-}
-
-const driftBand = 0.005   // 0.5%, fixed
-const tradeCost = 0.00075 // 0.075%/side ≡ 0.15% round-trip spread
-
-// band is one timeframe in the ensemble: EWMA eval length (bars), the z-limit
-// its assets must clear, and its slice of the capital budget.
-type band struct {
-	name              string
-	eval, zlim, alloc float64
-}
-
-// newBands is the multi-timeframe Kelly-style ensemble: z-limit DECREASES with
-// eval length (noisy short windows must clear a higher bar); alloc INCREASES
-// with eval length (Kelly: bigger bet on the more reliable signal). Budgets
-// sum to 1.0; unallocated stays in USDT cash.
-var newBands = []band{
-	{"short", 15, 2.0, 0.20},
-	{"medium", 60, 1.5, 0.30},
-	{"long", 240, 1.0, 0.50},
-}
-
-func mat(r, c int) [][]float64 {
-	m := make([][]float64, r)
-	for i := range m {
-		m[i] = make([]float64, c)
+	// 2 and 3 bands: distinct eval index combinations (ascending)
+	ne := len(evalOpts)
+	for i := 0; i < ne; i++ {
+		for j := i + 1; j < ne; j++ {
+			out = append(out, expand([]int{i, j})...)
+			for k := j + 1; k < ne; k++ {
+				out = append(out, expand([]int{i, j, k})...)
+			}
+		}
 	}
-	return m
+	return out
 }
 
-// simulate runs the generalized sharpetilt allocation rule over the cached
-// closes for an arbitrary band list and returns the portfolio equity curve.
-// When excludeNeg is true a negative-Sharpe asset is hard-excluded from a band
-// (the legacy behaviour); otherwise allocation is purely Sharpe/z driven.
-// Targets from all bands are summed then EWMA-smoothed (last band's decay)
-// before a drift-band rebalance with per-side cost. A single band with
-// alloc=1.0 and excludeNeg=true reproduces the original single-timeframe
-// strategy exactly.
-func simulate(bands []band, excludeNeg bool, closes map[string][]point) []point {
+// expand produces every (z, excludeNeg, allocProfile) combination for a fixed
+// set of eval indices.
+func expand(idx []int) []cfg {
+	k := len(idx)
+	var out []cfg
+	zc := make([]float64, k)
+	xc := make([]bool, k)
+	var recZ func(p int)
+	var recX func(p int, z []float64)
+	recX = func(p int, z []float64) {
+		if p == k {
+			for _, prof := range allocProf {
+				w := allocWeights(k, prof)
+				bs := make([]band, k)
+				for m := 0; m < k; m++ {
+					bs[m] = band{eval: evalOpts[idx[m]], zlim: z[m], alloc: w[m], excludeNeg: xc[m]}
+				}
+				out = append(out, cfg{bs, descBands(bs, prof)})
+			}
+			return
+		}
+		for _, x := range excOpts {
+			xc[p] = x
+			recX(p+1, z)
+		}
+	}
+	recZ = func(p int) {
+		if p == k {
+			z := make([]float64, k)
+			copy(z, zc)
+			recX(0, z)
+			return
+		}
+		for _, z := range zOpts {
+			zc[p] = z
+			recZ(p + 1)
+		}
+	}
+	recZ(0)
+	return out
+}
+
+func allocWeights(k int, prof string) []float64 {
+	w := make([]float64, k)
+	switch prof {
+	case "equal":
+		for i := range w {
+			w[i] = 1.0 / float64(k)
+		}
+	case "incr": // more to longer eval (later index)
+		var tot float64
+		for i := range w {
+			w[i] = float64(i + 1)
+			tot += w[i]
+		}
+		for i := range w {
+			w[i] /= tot
+		}
+	case "decr": // more to shorter eval
+		var tot float64
+		for i := range w {
+			w[i] = float64(k - i)
+			tot += w[i]
+		}
+		for i := range w {
+			w[i] /= tot
+		}
+	}
+	return w
+}
+
+func descBands(bs []band, prof string) string {
+	s := ""
+	for i, b := range bs {
+		if i > 0 {
+			s += " + "
+		}
+		ex := ""
+		if b.excludeNeg {
+			ex = " exΘ"
+		}
+		s += fmt.Sprintf("%gm/z%.1f/%.0f%%%s", b.eval, b.zlim, b.alloc*100, ex)
+	}
+	if len(bs) > 1 {
+		s += " [" + prof + "]"
+	}
+	return s
+}
+
+// simulate runs the generalized multi-band allocation rule over closes and
+// returns the portfolio equity curve. excludeNeg is per band.
+func simulate(bands []band, closes map[string][]point) []point {
 	na, nb := len(pairs), len(bands)
 	n := len(closes[pairs[0]])
 	alpha := make([]float64, nb)
 	for b := range bands {
 		alpha[b] = 2.0 / (bands[b].eval + 1.0)
 	}
-	smooth := alpha[nb-1] // long band's decay smooths the final target -> low turnover
-
+	smooth := alpha[nb-1]
 	meanRet, varRet := mat(nb, na), mat(nb, na)
 	meanGap, varGap := mat(nb, na), mat(nb, na)
 	prevTarget := make([]float64, na)
@@ -211,7 +285,7 @@ func simulate(bands []band, excludeNeg bool, closes map[string][]point) []point 
 		for a := range pairs {
 			price[a] = closes[pairs[a]][t].v
 		}
-		for a := range pairs { // update every band's return EWMA from this bar
+		for a := range pairs {
 			p := price[a]
 			if havePrev[a] && prevClose[a] > 0 && p > 0 {
 				r := p/prevClose[a] - 1
@@ -257,7 +331,7 @@ func simulate(bands []band, excludeNeg bool, closes map[string][]point) []point 
 				mg := meanGap[b][a]
 				varGap[b][a] = (1 - alpha[b]) * (varGap[b][a] + alpha[b]*(gap-mg)*(gap-mg))
 				meanGap[b][a] = mg + alpha[b]*(gap-mg)
-				if excludeNeg && sh[a] < 0 {
+				if bands[b].excludeNeg && sh[a] < 0 {
 					continue
 				}
 				if sd := math.Sqrt(varGap[b][a]); sd > 0 {
@@ -279,7 +353,7 @@ func simulate(bands []band, excludeNeg bool, closes map[string][]point) []point 
 			prevTarget[a] = targets[a]
 		}
 		if total > 0 {
-			for a := range pairs { // sells first to free cash
+			for a := range pairs {
 				if price[a] <= 0 || math.Abs(qty[a]*price[a]/total-targets[a]) <= driftBand {
 					continue
 				}
@@ -288,7 +362,7 @@ func simulate(bands []band, excludeNeg bool, closes map[string][]point) []point 
 					cash += (-dv) * (1 - tradeCost)
 				}
 			}
-			for a := range pairs { // then buys
+			for a := range pairs {
 				if price[a] <= 0 || math.Abs(qty[a]*price[a]/total-targets[a]) <= driftBand {
 					continue
 				}
@@ -310,74 +384,26 @@ func simulate(bands []band, excludeNeg bool, closes map[string][]point) []point 
 	return eq
 }
 
-func tparse(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
-
-// ensureData fetches the universe once via API and inserts it into the DB cache.
-func ensureData() error {
-	if it, err := dbcandle.Series(exchangeName, "BTC", "USDT", dbIntervalS, "spot", tparse("2025-04-01"), tparse("2025-07-01")); err == nil && len(it.Candles) > 1000 {
-		return nil // already cached
+func mat(r, c int) [][]float64 {
+	m := make([][]float64, r)
+	for i := range m {
+		m[i] = make([]float64, c)
 	}
-	if err := dbexchange.Insert(dbexchange.Details{Name: exchangeName}); err != nil {
-		return fmt.Errorf("seed exchange: %w", err)
-	}
-	uid, err := dbexchange.UUIDByName(exchangeName)
-	if err != nil {
-		return err
-	}
-	cfg, err := config.ReadStrategyConfigFromFile(apiTemplate)
-	if err != nil {
-		return err
-	}
-	cfg.StrategySettings.DisableUSDTracking = true
-	bt, err := backtest.NewBacktesterFromConfigs(cfg, &config.BacktesterConfig{})
-	if err != nil {
-		return err
-	}
-	handlers, err := bt.DataHolder.GetAllData()
-	if err != nil {
-		return err
-	}
-	for _, h := range handlers {
-		dk, ok := h.(*btkline.DataFromKline)
-		if !ok || dk.Item == nil || len(dk.Item.Candles) == 0 {
-			continue
-		}
-		item := &dbcandle.Item{
-			ExchangeID: uid.String(),
-			Base:       dk.Item.Pair.Base.String(),
-			Quote:      dk.Item.Pair.Quote.String(),
-			Interval:   dbIntervalS,
-			Asset:      dk.Item.Asset.String(),
-		}
-		for _, cd := range dk.Item.Candles {
-			item.Candles = append(item.Candles, dbcandle.Candle{
-				Timestamp: cd.Time, Open: cd.Open, High: cd.High, Low: cd.Low, Close: cd.Close, Volume: cd.Volume,
-			})
-		}
-		if _, err := dbcandle.Insert(item); err != nil {
-			return fmt.Errorf("insert %s%s: %w", item.Base, item.Quote, err)
-		}
-		fmt.Fprintf(os.Stderr, "cached %s%s: %d candles\n", item.Base, item.Quote, len(item.Candles))
-	}
-	return nil
+	return m
 }
 
-// loadCloses reads each pair's close series from the DB for benchmarks.
-func loadCloses() (map[string][]point, error) {
-	out := make(map[string][]point)
-	for _, b := range pairs {
-		it, err := dbcandle.Series(exchangeName, b, "USDT", dbIntervalS, "spot", tparse("2025-04-01"), tparse("2025-07-01"))
-		if err != nil {
-			return nil, err
+func sliceCloses(in map[string][]point, s, e time.Time) map[string][]point {
+	out := make(map[string][]point, len(in))
+	for k, v := range in {
+		var w []point
+		for _, p := range v {
+			if !p.t.Before(s) && !p.t.After(e) {
+				w = append(w, p)
+			}
 		}
-		ps := make([]point, len(it.Candles))
-		for i := range it.Candles {
-			ps[i] = point{t: it.Candles[i].Timestamp, v: it.Candles[i].Close}
-		}
-		sort.Slice(ps, func(i, j int) bool { return ps[i].t.Before(ps[j].t) })
-		out[b] = ps
+		out[k] = w
 	}
-	return out, nil
+	return out
 }
 
 func windowSlice(curve []point, s, e time.Time) []point {
@@ -398,24 +424,6 @@ func windowReturn(curve []point, s, e time.Time) float64 {
 	return w[len(w)-1].v/w[0].v - 1
 }
 
-func equalWeightReturn(closes map[string][]point, s, e time.Time) float64 {
-	var sum float64
-	var n int
-	for _, b := range pairs {
-		if b == "USDC" {
-			continue // exclude the stable from the risk-basket benchmark
-		}
-		r := windowReturn(closes[b], s, e)
-		sum += r
-		n++
-	}
-	if n == 0 {
-		return 0
-	}
-	return sum / float64(n)
-}
-
-// windowSharpe is the annualised Sharpe of per-bar returns within the window.
 func windowSharpe(curve []point, s, e time.Time) float64 {
 	w := windowSlice(curve, s, e)
 	if len(w) < 3 {
@@ -443,7 +451,82 @@ func windowSharpe(curve []point, s, e time.Time) float64 {
 	if sd == 0 {
 		return 0
 	}
-	return mean / sd * math.Sqrt(525600) // annualise from 1m bars
+	return mean / sd * math.Sqrt(525600)
+}
+
+func equalWeightReturn(closes map[string][]point, s, e time.Time) float64 {
+	var sum float64
+	var n int
+	for _, b := range pairs {
+		if b == "USDC" {
+			continue
+		}
+		sum += windowReturn(closes[b], s, e)
+		n++
+	}
+	if n == 0 {
+		return 0
+	}
+	return sum / float64(n)
+}
+
+func loadCloses() (map[string][]point, error) {
+	out := make(map[string][]point)
+	for _, b := range pairs {
+		it, err := dbcandle.Series(exchangeName, b, "USDT", dbIntervalS, "spot", mustT("2025-04-01"), mustT("2025-07-01"))
+		if err != nil {
+			return nil, err
+		}
+		ps := make([]point, len(it.Candles))
+		for i := range it.Candles {
+			ps[i] = point{t: it.Candles[i].Timestamp, v: it.Candles[i].Close}
+		}
+		sort.Slice(ps, func(i, j int) bool { return ps[i].t.Before(ps[j].t) })
+		out[b] = ps
+	}
+	return out, nil
+}
+
+func mustT(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
+
+func ensureData() error {
+	if it, err := dbcandle.Series(exchangeName, "BTC", "USDT", dbIntervalS, "spot", mustT("2025-04-01"), mustT("2025-07-01")); err == nil && len(it.Candles) > 1000 {
+		return nil
+	}
+	if err := dbexchange.Insert(dbexchange.Details{Name: exchangeName}); err != nil {
+		return fmt.Errorf("seed exchange: %w", err)
+	}
+	uid, err := dbexchange.UUIDByName(exchangeName)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.ReadStrategyConfigFromFile(apiTemplate)
+	if err != nil {
+		return err
+	}
+	cfg.StrategySettings.DisableUSDTracking = true
+	bt, err := backtest.NewBacktesterFromConfigs(cfg, &config.BacktesterConfig{})
+	if err != nil {
+		return err
+	}
+	handlers, err := bt.DataHolder.GetAllData()
+	if err != nil {
+		return err
+	}
+	for _, h := range handlers {
+		dk, ok := h.(*btkline.DataFromKline)
+		if !ok || dk.Item == nil || len(dk.Item.Candles) == 0 {
+			continue
+		}
+		item := &dbcandle.Item{ExchangeID: uid.String(), Base: dk.Item.Pair.Base.String(), Quote: dk.Item.Pair.Quote.String(), Interval: dbIntervalS, Asset: dk.Item.Asset.String()}
+		for _, cd := range dk.Item.Candles {
+			item.Candles = append(item.Candles, dbcandle.Candle{Timestamp: cd.Time, Open: cd.Open, High: cd.High, Low: cd.Low, Close: cd.Close, Volume: cd.Volume})
+		}
+		if _, err := dbcandle.Insert(item); err != nil {
+			return fmt.Errorf("insert %s%s: %w", item.Base, item.Quote, err)
+		}
+	}
+	return nil
 }
 
 func setupDB() error {
