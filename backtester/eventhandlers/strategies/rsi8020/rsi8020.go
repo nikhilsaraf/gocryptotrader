@@ -22,14 +22,13 @@ const (
 	rsiPeriodKey  = "rsi-period"
 	rsiLowKey     = "rsi-low"
 	rsiHighKey    = "rsi-high"
-	targetHighKey = "target-allocation-high"
-	targetLowKey  = "target-allocation-low"
-	// trendSMAPeriod is the lookback for the simple moving average trend filter
-	trendSMAPeriod = 200
-	// trendBand is the deadband around the SMA (fraction) within which the
-	// trend is treated as neutral, to avoid whipsawing on crossings
-	trendBand = 0.05
-	description   = `RSI strategy that rebalances a single spot pair to a target base-currency allocation: when RSI is oversold it tops the base holding up to the high target (default 80%), and when RSI is overbought it trims the base holding down to the low target (default 20%).`
+	targetHighKey  = "target-allocation-high"
+	targetLowKey   = "target-allocation-low"
+	trendSMAKey    = "trend-sma-period"
+	trendBandKey   = "trend-band"
+	defaultSMA     = 200  // default SMA trend-filter lookback
+	defaultBand    = 0.05 // default deadband around the SMA
+	description    = `RSI strategy that rebalances a single spot pair to a target base-currency allocation: when RSI is oversold it tops the base holding up to the high target (default 80%), and when RSI is overbought it trims the base holding down to the low target (default 20%).`
 )
 
 // Strategy is an implementation of the Handler interface
@@ -40,6 +39,8 @@ type Strategy struct {
 	rsiHigh    decimal.Decimal
 	targetHigh decimal.Decimal // base allocation fraction to reach when buying (RSI oversold)
 	targetLow  decimal.Decimal // base allocation fraction to reach when selling (RSI overbought)
+	trendSMA   int             // SMA trend-filter lookback in candles
+	trendBand  float64         // deadband fraction around the SMA
 }
 
 // Name returns the name of the strategy
@@ -98,7 +99,7 @@ func (s *Strategy) OnSignal(d data.Handler, f funding.IFundingTransferer, _ port
 		return &es, nil
 	}
 
-	trend := smaTrend(backfilledData, trendSMAPeriod, trendBand)
+	trend := smaTrend(backfilledData, s.trendSMA, s.trendBand)
 	switch {
 	case latestRSIValue.GreaterThanOrEqual(s.rsiHigh):
 		if trend >= 0 {
@@ -246,6 +247,18 @@ func (s *Strategy) SetCustomSettings(customSettings map[string]any) error {
 				return fmt.Errorf("%w provided target-allocation-low value must be in [0,1]: %v", base.ErrInvalidCustomSettings, v)
 			}
 			s.targetLow = decimal.NewFromFloat(target)
+		case trendSMAKey:
+			sma, ok := v.(float64)
+			if !ok || sma < 1 {
+				return fmt.Errorf("%w provided trend-sma-period value must be >= 1: %v", base.ErrInvalidCustomSettings, v)
+			}
+			s.trendSMA = int(sma)
+		case trendBandKey:
+			band, ok := v.(float64)
+			if !ok || band < 0 {
+				return fmt.Errorf("%w provided trend-band value must be >= 0: %v", base.ErrInvalidCustomSettings, v)
+			}
+			s.trendBand = band
 		default:
 			return fmt.Errorf("%w unrecognised custom setting key %v with value %v. Cannot apply", base.ErrInvalidCustomSettings, k, v)
 		}
@@ -261,6 +274,8 @@ func (s *Strategy) SetDefaults() {
 	s.rsiPeriod = decimal.NewFromInt(14)
 	s.targetHigh = decimal.NewFromFloat(0.8)
 	s.targetLow = decimal.NewFromFloat(0.2)
+	s.trendSMA = defaultSMA
+	s.trendBand = defaultBand
 }
 
 // smaTrend classifies the latest close relative to the simple moving average of
