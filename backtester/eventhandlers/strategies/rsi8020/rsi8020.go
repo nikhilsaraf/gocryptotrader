@@ -121,21 +121,16 @@ func (s *Strategy) OnSignal(d data.Handler, f funding.IFundingTransferer, _ port
 			return nil, err
 		}
 	default:
-		// Neutral RSI: let a decisive trend drive allocation so capital is not
-		// left idle. Inside the deadband (trend == 0) hold the current
-		// allocation. setRebalanceLimit no-ops when already at target.
-		switch trend {
-		case 1:
+		// Neutral RSI: deploy idle cash into a decisive uptrend, but never
+		// de-risk here. Trend-following sells lag BTC's sharp recoveries and
+		// cost more than they protect; selling is left to RSI-overbought in a
+		// confirmed downtrend. setRebalanceLimit no-ops when already at target.
+		if trend == 1 {
 			es.SetDirection(order.Buy)
 			if err := s.setRebalanceLimit(&es, f, s.targetHigh); err != nil {
 				return nil, err
 			}
-		case -1:
-			es.SetDirection(order.Sell)
-			if err := s.setRebalanceLimit(&es, f, s.targetLow); err != nil {
-				return nil, err
-			}
-		default:
+		} else {
 			es.SetDirection(order.DoNothing)
 		}
 	}
