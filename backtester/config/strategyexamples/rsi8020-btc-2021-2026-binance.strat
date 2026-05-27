@@ -9,7 +9,7 @@
    "rsi-high": 70,
    "rsi-low": 30,
    "rsi-period": 14,
-   "target-allocation-high": 0.8,
+   "target-allocation-high": 1.0,
    "target-allocation-low": 0.2
   }
  },
