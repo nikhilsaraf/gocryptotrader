@@ -1,9 +1,16 @@
-| Fold | Train | Test | Chosen | TrainSharpe | TestRet | TestSharpe | BTC | EqualWt | Beat both? |
-|---|---|---|---|---|---|---|---|---|---|
-| F1 | 04-01..04-28 | 04-29..05-12 | eval=1440/z=0.5 | -1.30 | +15.69% | 6.95 | +9.52% | +18.02% | no |
-| F2 | 04-15..05-12 | 05-13..05-26 | eval=1440/z=1 | 4.70 | +3.01% | 2.02 | +5.93% | -0.41% | no |
-| F3 | 04-29..05-26 | 05-27..06-09 | eval=1440/z=1.5 | 4.51 | -4.63% | -6.93 | -3.45% | -8.78% | no |
-| F4 | 05-13..06-09 | 06-10..06-23 | eval=1440/z=2.5 | -0.19 | -1.98% | -6.30 | -8.55% | -19.40% | YES |
-| F5 | 05-27..06-23 | 06-24..06-30 | eval=1440/z=2.5 | -4.41 | +0.30% | 2.72 | +2.78% | +2.82% | no |
+Multi-timeframe bands (eval / z-limit / allocation):
+- short  eval=15m  z>=2.0  alloc=20%
+- medium eval=60m  z>=1.5  alloc=30%
+- long   eval=240m  z>=1.0  alloc=50%
+(drift band 0.5%, cost 0.075%/side, no negative-Sharpe hard exclude)
 
-**Chained out-of-sample: strategy +11.75% · BTC +5.28% · equal-weight -11.14%**
+| Period | Strategy | BTC (hold) | EqualWt (hold) |
+|---|---|---|---|
+| Apr 01-15 | -8.87% | +2.64% | -2.78% |
+| Apr 15-30 | -4.18% | +11.31% | +10.73% |
+| May 01-15 | +8.77% | +9.94% | +21.70% |
+| May 15-31 | -11.17% | +0.57% | -9.86% |
+| Jun 01-15 | -9.93% | +0.74% | -5.49% |
+| Jun 16-30 | -7.09% | +2.63% | -0.75% |
+
+**Full 3 months — strategy -30.75% (Sharpe -3.26, final $6851) · BTC +31.23% · equal-weight +10.79%**

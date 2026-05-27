@@ -45,10 +45,6 @@ type point struct {
 	v float64
 }
 
-type combo struct{ eval, z float64 }
-
-func (c combo) String() string { return fmt.Sprintf("eval=%g/z=%g", c.eval, c.z) }
-
 func main() {
 	setupLogger()
 	if err := setupDB(); err != nil {
@@ -65,59 +61,39 @@ func main() {
 		os.Exit(1)
 	}
 
-	var combos []combo
-	for _, e := range []float64{15, 30, 60, 180, 1440} {
-		for _, z := range []float64{0.5, 1.0, 1.5, 2.0, 2.5} {
-			combos = append(combos, combo{e, z})
-		}
-	}
+	curve := simulate(closes)
 
-	curves := make([][]point, len(combos))
-	for i, c := range combos {
-		curves[i] = simulate(c, closes)
-		fmt.Fprintf(os.Stderr, "combo %s: pts=%d final=%.0f\n", c, len(curves[i]), last(curves[i]))
-	}
-
-	type fold struct {
-		name               string
-		trS, trE, teS, teE time.Time
-	}
 	d := func(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
-	folds := []fold{
-		{"F1", d("2025-04-01"), d("2025-04-28"), d("2025-04-29"), d("2025-05-12")},
-		{"F2", d("2025-04-15"), d("2025-05-12"), d("2025-05-13"), d("2025-05-26")},
-		{"F3", d("2025-04-29"), d("2025-05-26"), d("2025-05-27"), d("2025-06-09")},
-		{"F4", d("2025-05-13"), d("2025-06-09"), d("2025-06-10"), d("2025-06-23")},
-		{"F5", d("2025-05-27"), d("2025-06-23"), d("2025-06-24"), d("2025-06-30")},
+	periods := []struct {
+		name string
+		s, e time.Time
+	}{
+		{"Apr 01-15", d("2025-04-01"), d("2025-04-15")},
+		{"Apr 15-30", d("2025-04-15"), d("2025-04-30")},
+		{"May 01-15", d("2025-05-01"), d("2025-05-15")},
+		{"May 15-31", d("2025-05-15"), d("2025-05-31")},
+		{"Jun 01-15", d("2025-06-01"), d("2025-06-15")},
+		{"Jun 16-30", d("2025-06-16"), d("2025-06-30")},
 	}
 
-	out := "| Fold | Train | Test | Chosen | TrainSharpe | TestRet | TestSharpe | BTC | EqualWt | Beat both? |\n"
-	out += "|---|---|---|---|---|---|---|---|---|---|\n"
-	wf, btc, ew := 1.0, 1.0, 1.0
-	for _, fo := range folds {
-		bestI, bestTr := -1, math.Inf(-1)
-		for i := range combos {
-			if s := windowSharpe(curves[i], fo.trS, fo.trE); s > bestTr {
-				bestTr, bestI = s, i
-			}
-		}
-		tRet := windowReturn(curves[bestI], fo.teS, fo.teE)
-		tSh := windowSharpe(curves[bestI], fo.teS, fo.teE)
-		bRet := windowReturn(closes["BTC"], fo.teS, fo.teE) - 0.00075
-		eRet := equalWeightReturn(closes, fo.teS, fo.teE) - 0.00075
-		wf *= 1 + tRet
-		btc *= 1 + bRet
-		ew *= 1 + eRet
-		beat := "no"
-		if tRet > bRet && tRet > eRet {
-			beat = "YES"
-		}
-		out += fmt.Sprintf("| %s | %s..%s | %s..%s | %s | %.2f | %+.2f%% | %.2f | %+.2f%% | %+.2f%% | %s |\n",
-			fo.name, fo.trS.Format("01-02"), fo.trE.Format("01-02"), fo.teS.Format("01-02"), fo.teE.Format("01-02"),
-			combos[bestI], bestTr, tRet*100, tSh, bRet*100, eRet*100, beat)
+	out := "Multi-timeframe bands (eval / z-limit / allocation):\n"
+	for _, b := range bands {
+		out += fmt.Sprintf("- %-6s eval=%gm  z>=%.1f  alloc=%.0f%%\n", b.name, b.eval, b.zlim, b.alloc*100)
 	}
-	out += fmt.Sprintf("\n**Chained out-of-sample: strategy %+.2f%% · BTC %+.2f%% · equal-weight %+.2f%%**\n",
-		(wf-1)*100, (btc-1)*100, (ew-1)*100)
+	out += fmt.Sprintf("(drift band %.1f%%, cost %.3f%%/side, no negative-Sharpe hard exclude)\n\n", driftBand*100, tradeCost*100)
+	out += "| Period | Strategy | BTC (hold) | EqualWt (hold) |\n|---|---|---|---|\n"
+	for _, p := range periods {
+		out += fmt.Sprintf("| %s | %+.2f%% | %+.2f%% | %+.2f%% |\n",
+			p.name, windowReturn(curve, p.s, p.e)*100,
+			windowReturn(closes["BTC"], p.s, p.e)*100, equalWeightReturn(closes, p.s, p.e)*100)
+	}
+	fS, fE := d("2025-04-01"), d("2025-06-30")
+	sFull := windowReturn(curve, fS, fE)
+	bFull := windowReturn(closes["BTC"], fS, fE) - tradeCost
+	eFull := equalWeightReturn(closes, fS, fE) - tradeCost
+	out += fmt.Sprintf("\n**Full 3 months — strategy %+.2f%% (Sharpe %.2f, final $%.0f) · BTC %+.2f%% · equal-weight %+.2f%%**\n",
+		sFull*100, windowSharpe(curve, fS, fE), last(curve), bFull*100, eFull*100)
+
 	if err := os.WriteFile(resultsPath, []byte(out), 0o644); err != nil {
 		fmt.Println("write:", err)
 	}
@@ -132,23 +108,53 @@ func last(p []point) float64 {
 	return p[len(p)-1].v
 }
 
-const driftBand = 0.005 // 0.5%, fixed (not swept)
+const driftBand = 0.005  // 0.5%, fixed
 const tradeCost = 0.00075 // 0.075%/side ≡ 0.15% round-trip spread
 
-// simulate runs a fast in-memory backtest of the sharpetilt allocation rule
-// over the cached closes for one (eval, z) combo, returning the portfolio
-// equity curve. It mirrors the committed sharpetilt strategy: EWMA Sharpe per
-// asset, dollar-weighted portfolio Sharpe, z-gated excess targets with EWMA
-// smoothing, negative-Sharpe exit, and a drift band, with per-side cost on
-// every trade. USDT is implicit cash; USDC is a tradeable near-cash asset.
-func simulate(c combo, closes map[string][]point) []point {
-	na := len(pairs)
+// bands defines the multi-timeframe Kelly-style ensemble. Each band measures
+// each asset's Sharpe over its own EWMA eval window, gates significance with
+// its own z-limit, and controls its own slice of the capital budget:
+//   - z-limit DECREASES with eval length: a noisy short window must clear a
+//     high bar (z>=2.0) to act; a reliable long window acts on weaker signals
+//     (z>=1.0).
+//   - alloc INCREASES with eval length (Kelly: more confidence in the longer
+//     window -> bigger bet) but short/medium still get a real budget so we do
+//     not refrain from sizing up on fast signals.
+// Budgets sum to 1.0 (fully invested when every band has a qualifier);
+// unallocated budget stays in USDT cash. There is no hard negative-Sharpe
+// exclude — allocation is entirely Sharpe/z driven.
+var bands = []struct {
+	name              string
+	eval, zlim, alloc float64
+}{
+	{"short", 15, 2.0, 0.20},
+	{"medium", 60, 1.5, 0.30},
+	{"long", 240, 1.0, 0.50},
+}
+
+func mat(r, c int) [][]float64 {
+	m := make([][]float64, r)
+	for i := range m {
+		m[i] = make([]float64, c)
+	}
+	return m
+}
+
+// simulate runs the multi-timeframe sharpetilt allocation rule over the cached
+// closes and returns the portfolio equity curve. Targets from all bands are
+// summed then EWMA-smoothed (with the long band's decay) before a drift-band
+// rebalance with per-side cost. USDT is implicit cash; USDC is a near-cash asset.
+func simulate(closes map[string][]point) []point {
+	na, nb := len(pairs), len(bands)
 	n := len(closes[pairs[0]])
-	alpha := 2.0 / (c.eval + 1.0)
-	meanRet := make([]float64, na)
-	varRet := make([]float64, na)
-	meanGap := make([]float64, na)
-	varGap := make([]float64, na)
+	alpha := make([]float64, nb)
+	for b := range bands {
+		alpha[b] = 2.0 / (bands[b].eval + 1.0)
+	}
+	smooth := alpha[nb-1] // long band's decay smooths the final target -> low turnover
+
+	meanRet, varRet := mat(nb, na), mat(nb, na)
+	meanGap, varGap := mat(nb, na), mat(nb, na)
 	prevTarget := make([]float64, na)
 	prevClose := make([]float64, na)
 	havePrev := make([]bool, na)
@@ -162,63 +168,68 @@ func simulate(c combo, closes map[string][]point) []point {
 		for a := range pairs {
 			price[a] = closes[pairs[a]][t].v
 		}
-		sharpe := make([]float64, na)
-		valid := make([]bool, na)
-		for a := range pairs {
+		for a := range pairs { // update every band's return EWMA from this bar
 			p := price[a]
 			if havePrev[a] && prevClose[a] > 0 && p > 0 {
 				r := p/prevClose[a] - 1
-				m := meanRet[a]
-				varRet[a] = (1 - alpha) * (varRet[a] + alpha*(r-m)*(r-m))
-				meanRet[a] = m + alpha*(r-m)
+				for b := range bands {
+					m := meanRet[b][a]
+					varRet[b][a] = (1 - alpha[b]) * (varRet[b][a] + alpha[b]*(r-m)*(r-m))
+					meanRet[b][a] = m + alpha[b]*(r-m)
+				}
 				bars[a]++
 			}
 			if p > 0 {
 				prevClose[a], havePrev[a] = p, true
-			}
-			if sd := math.Sqrt(varRet[a]); float64(bars[a]) >= c.eval && sd > 0 {
-				sharpe[a], valid[a] = meanRet[a]/sd, true
 			}
 		}
 		total := cash
 		for a := range pairs {
 			total += qty[a] * price[a]
 		}
-		var pSharpe float64
-		if total > 0 {
+		raw := make([]float64, na)
+		for b := range bands {
+			sh := make([]float64, na)
+			valid := make([]bool, na)
 			for a := range pairs {
-				if valid[a] {
-					pSharpe += (qty[a] * price[a] / total) * sharpe[a]
+				if sd := math.Sqrt(varRet[b][a]); float64(bars[a]) >= bands[b].eval && sd > 0 {
+					sh[a], valid[a] = meanRet[b][a]/sd, true
 				}
 			}
-		}
-		scores := make([]float64, na)
-		var sum float64
-		for a := range pairs {
-			if !valid[a] {
-				continue
+			var pSharpe float64
+			if total > 0 {
+				for a := range pairs {
+					if valid[a] {
+						pSharpe += (qty[a] * price[a] / total) * sh[a]
+					}
+				}
 			}
-			gap := sharpe[a] - pSharpe
-			mg := meanGap[a]
-			varGap[a] = (1 - alpha) * (varGap[a] + alpha*(gap-mg)*(gap-mg))
-			meanGap[a] = mg + alpha*(gap-mg)
-			if sharpe[a] < 0 {
-				continue
+			scores := make([]float64, na)
+			var sum float64
+			for a := range pairs {
+				if !valid[a] {
+					continue
+				}
+				gap := sh[a] - pSharpe
+				mg := meanGap[b][a]
+				varGap[b][a] = (1 - alpha[b]) * (varGap[b][a] + alpha[b]*(gap-mg)*(gap-mg))
+				meanGap[b][a] = mg + alpha[b]*(gap-mg)
+				if sd := math.Sqrt(varGap[b][a]); sd > 0 {
+					if z := gap / sd; z > bands[b].zlim {
+						scores[a] = z - bands[b].zlim
+						sum += scores[a]
+					}
+				}
 			}
-			if sd := math.Sqrt(varGap[a]); sd > 0 {
-				if z := gap / sd; z > c.z {
-					scores[a] = z - c.z
-					sum += scores[a]
+			if sum > 0 {
+				for a := range pairs {
+					raw[a] += bands[b].alloc * scores[a] / sum
 				}
 			}
 		}
 		targets := make([]float64, na)
 		for a := range pairs {
-			raw := 0.0
-			if sum > 0 {
-				raw = scores[a] / sum
-			}
-			targets[a] = prevTarget[a] + alpha*(raw-prevTarget[a])
+			targets[a] = prevTarget[a] + smooth*(raw[a]-prevTarget[a])
 			prevTarget[a] = targets[a]
 		}
 		if total > 0 {
