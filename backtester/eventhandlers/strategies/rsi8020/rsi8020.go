@@ -111,9 +111,9 @@ func (s *Strategy) OnSignal(d data.Handler, f funding.IFundingTransferer, _ port
 			return nil, err
 		}
 	case latestRSIValue.LessThanOrEqual(s.rsiLow):
-		if trend <= 0 {
+		if trend < 0 {
 			es.SetDirection(order.DoNothing)
-			es.AppendReason("oversold but not in an uptrend, not catching the knife")
+			es.AppendReason("oversold but in a confirmed downtrend, not catching the knife")
 			break
 		}
 		es.SetDirection(order.Buy)
