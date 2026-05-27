@@ -145,9 +145,14 @@ func main() {
 	oos := arg == "oos"
 	oosLabel := "q1"
 	scoreStart, scoreEnd := "2025-04-01", "2025-06-30"
-	if arg == "universe" {
-		// universe tests span Q4-2024 + Q1-2025 (both cached).
+	if arg == "universe" || arg == "meta" {
+		// these span Q4-2024 + Q1-2025 (both cached).
 		dataStart, dataEnd = "2024-10-01", "2025-07-01"
+	}
+	if arg == "fetch" {
+		// fetch the extra universe tokens for Q4-2024 + Q1-2025.
+		dataStart, dataEnd = "2024-10-01", "2025-04-01"
+		apiCfg = "/tmp/api15_new.strat"
 	}
 	if oos {
 		if len(os.Args) > 2 {
@@ -169,6 +174,14 @@ func main() {
 	if err := setupDB(); err != nil {
 		fmt.Println("setupDB:", err)
 		os.Exit(1)
+	}
+	if arg == "fetch" {
+		if err := fetchConfig(); err != nil {
+			fmt.Println("fetch:", err)
+			os.Exit(1)
+		}
+		fmt.Println("FETCH_DONE")
+		return
 	}
 	if err := ensureData(); err != nil {
 		fmt.Println("ensureData:", err)
@@ -1201,6 +1214,54 @@ func ensureData() error {
 		if _, err := dbcandle.Insert(item); err != nil {
 			return fmt.Errorf("insert %s%s: %w", item.Base, item.Quote, err)
 		}
+	}
+	return nil
+}
+
+// fetchConfig fetches the pairs in apiCfg over [dataStart,dataEnd] and inserts
+// any not already cached for that range (per-pair guard; no BTC short-circuit).
+func fetchConfig() error {
+	if _, err := dbexchange.UUIDByName(exchangeName); err != nil {
+		if err := dbexchange.Insert(dbexchange.Details{Name: exchangeName}); err != nil {
+			return fmt.Errorf("seed exchange: %w", err)
+		}
+	}
+	uid, err := dbexchange.UUIDByName(exchangeName)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.ReadStrategyConfigFromFile(apiCfg)
+	if err != nil {
+		return err
+	}
+	cfg.StrategySettings.CustomSettings = nil
+	cfg.StrategySettings.DisableUSDTracking = true
+	bt, err := backtest.NewBacktesterFromConfigs(cfg, &config.BacktesterConfig{})
+	if err != nil {
+		return err
+	}
+	handlers, err := bt.DataHolder.GetAllData()
+	if err != nil {
+		return err
+	}
+	for _, h := range handlers {
+		dk, ok := h.(*btkline.DataFromKline)
+		if !ok || dk.Item == nil || len(dk.Item.Candles) == 0 {
+			continue
+		}
+		base, quote := dk.Item.Pair.Base.String(), dk.Item.Pair.Quote.String()
+		if it, err := dbcandle.Series(exchangeName, base, quote, dbIntervalS, "spot", mustT(dataStart), mustT(dataEnd)); err == nil && len(it.Candles) > 1000 {
+			fmt.Fprintf(os.Stderr, "skip %s%s (cached)\n", base, quote)
+			continue
+		}
+		item := &dbcandle.Item{ExchangeID: uid.String(), Base: base, Quote: quote, Interval: dbIntervalS, Asset: dk.Item.Asset.String()}
+		for _, cd := range dk.Item.Candles {
+			item.Candles = append(item.Candles, dbcandle.Candle{Timestamp: cd.Time, Open: cd.Open, High: cd.High, Low: cd.Low, Close: cd.Close, Volume: cd.Volume})
+		}
+		if _, err := dbcandle.Insert(item); err != nil {
+			return fmt.Errorf("insert %s%s: %w", base, quote, err)
+		}
+		fmt.Fprintf(os.Stderr, "cached %s%s: %d\n", base, quote, len(item.Candles))
 	}
 	return nil
 }
