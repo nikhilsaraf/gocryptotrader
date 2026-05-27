@@ -48,7 +48,13 @@ const (
 	tradeCost    = 0.00075 // per side; round-trip = 2x
 )
 
-var pairs = []string{"BTC", "ETH", "DOGE", "XRP", "SOL", "ZEC", "LINK", "AVAX", "USDC", "HBAR"}
+// full original tradeable universe (BTC first for regime/initBTC; USDT is cash,
+// REP excluded for lack of data). The meta mode uses all of these.
+var pairs = []string{
+	"BTC", "ETH", "DOGE", "XRP", "SOL", "ZEC", "LINK", "AVAX", "USDC", "HBAR",
+	"XLM", "FIL", "LTC", "ARB", "OP", "ICP", "BAT", "MANA", "ZRX", "KSM",
+	"ALGO", "AR", "NEAR", "XTZ", "TRX",
+}
 
 // data range + fetch config (mutable: OOS mode points these at Q1 2025).
 var (
@@ -194,6 +200,10 @@ func main() {
 	}
 	if arg == "universe" {
 		runUniverseMode(full)
+		return
+	}
+	if arg == "meta" {
+		runMetaMode(full)
 		return
 	}
 
@@ -660,13 +670,16 @@ func simulateSignal(sig [][]float64, p params) []point {
 }
 
 // sigBand is one signal in a combined ensemble: a precomputed signal series,
-// its z-limit and excludeNeg, its budget share, and the period (for decay).
+// its z-limit and excludeNeg, its budget share, the period (for decay), and an
+// optional regime activation (activeWhen: 0=always, +1=only when BTC is in an
+// up-regime, -1=only in a down-regime) used by the regime-switched meta-strategy.
 type sigBand struct {
-	sig    [][]float64
-	zlim   float64
-	excNeg bool
-	alloc  float64
-	period float64
+	sig        [][]float64
+	zlim       float64
+	excNeg     bool
+	alloc      float64
+	period     float64
+	activeWhen int
 }
 
 // simulateCombo runs an ensemble of signal bands. Each band z-gates its own
@@ -706,9 +719,16 @@ func simulateCombo(bands []sigBand, cashGate bool, edgeMult float64, minHold int
 		raw := make([]float64, na)
 		conv := make([]float64, na) // blended conviction for the edge gate
 		regimeCash := regime && t < len(btcAbove) && !btcAbove[t]
+		reg := -1
+		if t < len(btcAbove) && btcAbove[t] {
+			reg = 1
+		}
 		for b := range bands {
 			if regimeCash {
 				break // BTC below its trend MA: force de-risk to cash this bar
+			}
+			if bands[b].activeWhen != 0 && bands[b].activeWhen != reg {
+				continue // band inactive in the current regime (meta-strategy switch)
 			}
 			var meanSig, wSig float64
 			var nv int
@@ -956,6 +976,87 @@ func simulateUniverse(bands []sigBand, cashGate bool, edgeMult float64, minHold 
 		eq = append(eq, point{t: times[t], v: v})
 	}
 	return eq
+}
+
+// revBands / momBands build the reversion and momentum sleeves (signals
+// recomputed for the current window's matrix). activeWhen sets regime gating.
+func revBands(activeWhen int, alloc float64) []sigBand {
+	return []sigBand{
+		{sig: computeSignal("rsi", 4320, -1), zlim: 2.5, alloc: alloc * 0.34, period: 4320, activeWhen: activeWhen},
+		{sig: computeSignal("sma", 4320, -1), zlim: 2.5, alloc: alloc * 0.33, period: 4320, activeWhen: activeWhen},
+		{sig: computeSignal("ema", 4320, -1), zlim: 2.5, alloc: alloc * 0.33, period: 4320, activeWhen: activeWhen},
+	}
+}
+
+func momBands(activeWhen int, alloc float64) []sigBand {
+	return []sigBand{
+		{sig: computeSignal("rsi", 1440, +1), zlim: 1.0, alloc: alloc * 0.34, period: 1440, activeWhen: activeWhen},
+		{sig: computeSignal("sma", 1440, +1), zlim: 1.0, alloc: alloc * 0.33, period: 1440, activeWhen: activeWhen},
+		{sig: computeSignal("ema", 1440, +1), zlim: 1.0, alloc: alloc * 0.33, period: 1440, activeWhen: activeWhen},
+	}
+}
+
+// runMetaMode runs 5 progressively-refined rounds (reversion, momentum,
+// regime-switch, blended core+overlay, tuned) on Q4-2024 + Q1-2025, vs
+// 100% BTC and equal-weight benchmarks.
+func runMetaMode(full map[string][]point) {
+	d := func(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
+	windows := []struct {
+		name string
+		s, e time.Time
+	}{
+		{"Q4-2024", d("2024-10-01"), d("2024-12-31")},
+		{"Q1-2025", d("2025-01-01"), d("2025-03-31")},
+	}
+	type rnd struct {
+		name     string
+		build    func() []sigBand
+		cashGate bool
+		edge     float64
+		regime   bool
+	}
+	rounds := []rnd{
+		{"R1 reversion (default)", func() []sigBand { return revBands(0, 1) }, true, 4, true},
+		{"R2 momentum (bull-capturer)", func() []sigBand { return momBands(0, 1) }, false, 8, false},
+		{"R3 regime-switch (mom↑ / rev↓)", func() []sigBand { return append(momBands(+1, 1), revBands(-1, 1)...) }, true, 4, false},
+		{"R4 rev core + mom overlay(↑)", func() []sigBand { return append(revBands(0, 0.5), momBands(+1, 0.5)...) }, true, 4, false},
+		{"R5 regime-switch, strict edge", func() []sigBand { return append(momBands(+1, 1), revBands(-1, 1)...) }, true, 8, false},
+	}
+
+	out := "# sharpetilt meta-strategy rounds — full 25-asset universe, OOS Q4-2024 + Q1-2025 (1m)\n\n"
+	type cell struct{ ret, sh, so float64 }
+	results := map[string]map[string]cell{}
+	bench := map[string][2]float64{} // window -> [btc, ew]
+	for _, w := range windows {
+		buildMatrix(full, w.s, w.e)
+		computeBTCRegime(1440)
+		scoreS, scoreE = w.s, w.e
+		bench[w.name] = [2]float64{windowReturn(seriesOf("BTC"), w.s, w.e), equalWeightReturn(w.s, w.e)}
+		for _, r := range rounds {
+			curve := simulateCombo(r.build(), r.cashGate, r.edge, 1440, r.regime)
+			if results[r.name] == nil {
+				results[r.name] = map[string]cell{}
+			}
+			results[r.name][w.name] = cell{windowReturn(curve, w.s, w.e), windowSharpe(curve, w.s, w.e), windowSortino(curve, w.s, w.e)}
+		}
+	}
+
+	out += "Benchmarks (return): "
+	for _, w := range windows {
+		out += fmt.Sprintf("%s BTC %+.1f%% / EW %+.1f%%   ", w.name, bench[w.name][0]*100, bench[w.name][1]*100)
+	}
+	out += "\n\n| Round | Q4-2024 ret (Sh/So) | Q1-2025 ret (Sh/So) |\n|---|---|---|\n"
+	for _, r := range rounds {
+		q4 := results[r.name]["Q4-2024"]
+		q1 := results[r.name]["Q1-2025"]
+		out += fmt.Sprintf("| %s | %+.2f%% (%.2f/%.2f) | %+.2f%% (%.2f/%.2f) |\n",
+			r.name, q4.ret*100, q4.sh, q4.so, q1.ret*100, q1.sh, q1.so)
+	}
+	if err := os.WriteFile(dir+"/walkforward/meta_results.md", []byte(out), 0o644); err != nil {
+		fmt.Println("write:", err)
+	}
+	fmt.Print(out)
+	fmt.Println("META_DONE")
 }
 
 // runUniverseMode runs tests (a)/(b)/(c) on Q4-2024 and Q1-2025.
