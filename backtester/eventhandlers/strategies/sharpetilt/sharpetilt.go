@@ -40,11 +40,16 @@ type band struct {
 	excludeNeg bool
 }
 
-// defaultBands is the validated SMA momentum+reversion straddle (3-day window,
-// strict z, 50/50) — the highest risk-adjusted config from the combine sweep.
+// defaultBands is the out-of-sample-validated reversion ensemble: RSI, SMA and
+// EMA mean-reversion at the 3-day window with a strict z gate, equal-weighted.
+// Paired with the cash gate, 1-day min-hold and BTC-regime gate (see
+// SetDefaults), this was the only family robust across both the in-sample
+// (Apr-Jun 2025) and the disjoint OOS (Q1 2025 crash) windows — the naive
+// un-gated straddle that topped in-sample did not generalize.
 var defaultBands = []band{
-	{kind: "sma", period: 4320, dir: +1, zlim: 2.5, alloc: 0.5},
-	{kind: "sma", period: 4320, dir: -1, zlim: 2.5, alloc: 0.5},
+	{kind: "rsi", period: 4320, dir: -1, zlim: 2.5, alloc: 0.34},
+	{kind: "sma", period: 4320, dir: -1, zlim: 2.5, alloc: 0.33},
+	{kind: "ema", period: 4320, dir: -1, zlim: 2.5, alloc: 0.33},
 }
 
 // bandState holds per-asset incremental indicator + z-gap state for one band.
@@ -61,15 +66,22 @@ type bandState struct {
 // Strategy is an implementation of the Handler interface.
 type Strategy struct {
 	base.Strategy
-	bands     []band
-	cashGate  bool
-	edgeMult  float64
-	driftBand float64
+	bands           []band
+	cashGate        bool
+	edgeMult        float64
+	driftBand       float64
+	minHold         int  // minimum bars between trades per asset (turnover control)
+	btcRegime       bool // de-risk to cash when BTC is below its trend SMA
+	btcRegimePeriod int
 
 	prevClose  map[string]float64
 	bars       map[string]int
 	st         map[string][]bandState // per pair, indexed by band
 	prevTarget map[string]float64
+	lastTrade  map[string]int
+	barIdx     int
+	btcWin     []float64
+	btcSum     float64
 }
 
 // Name returns the name of the strategy.
@@ -116,7 +128,7 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 	smooth := 2.0 / (float64(maxPeriod) + 1.0)
 
 	assets := make([]asset, 0, len(d))
-	var quoteAvailable, totalValue float64
+	var quoteAvailable, totalValue, btcPrice float64
 	haveQuote := false
 	for i := range d {
 		es, err := s.GetBaseData(d[i])
@@ -131,6 +143,9 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		es.SetDirection(order.DoNothing)
 		pair := es.Pair().String()
 		price := latest.GetClosePrice().InexactFloat64()
+		if es.Pair().Base.String() == "BTC" {
+			btcPrice = price
+		}
 		hasData, err := d[i].HasDataAtTime(latest.GetTime())
 		if err != nil {
 			return nil, err
@@ -173,9 +188,28 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		return collect(assets), nil
 	}
 
+	s.barIdx++
+	// BTC-regime gate: maintain a rolling SMA of BTC and force de-risk to cash
+	// when BTC trades below it (down-regime protection that generalised OOS).
+	regimeCash := false
+	if btcPrice > 0 {
+		s.btcWin = append(s.btcWin, btcPrice)
+		s.btcSum += btcPrice
+		if len(s.btcWin) > s.btcRegimePeriod {
+			s.btcSum -= s.btcWin[0]
+			s.btcWin = s.btcWin[1:]
+		}
+		if s.btcRegime && len(s.btcWin) >= s.btcRegimePeriod && btcPrice < s.btcSum/float64(len(s.btcWin)) {
+			regimeCash = true
+		}
+	}
+
 	raw := make([]float64, len(assets))
 	conv := make([]float64, len(assets))
 	for b := range s.bands {
+		if regimeCash {
+			break // targets stay 0 -> de-risk to cash through the drift band
+		}
 		var meanSig, wSig float64
 		var nv int
 		for i := range assets {
@@ -232,13 +266,14 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		}
 		cur := a.baseVal / totalValue
 		dw := target - cur
-		if math.Abs(dw) <= s.driftBand {
+		if math.Abs(dw) <= s.driftBand || s.barIdx-s.lastTrade[a.pair] < s.minHold {
 			continue
 		}
 		if dw < 0 { // de-risk: never edge-gated
 			a.es.SetDirection(order.Sell)
 			a.es.SetSellLimit(decimal.NewFromFloat(-dw * totalValue / a.price))
 			a.es.AppendReasonf("trim to %.3f", target)
+			s.lastTrade[a.pair] = s.barIdx
 			continue
 		}
 		if dw*conv[i] <= s.edgeMult*roundTrip { // buy edge gate
@@ -247,6 +282,7 @@ func (s *Strategy) OnSimultaneousSignals(d []data.Handler, f funding.IFundingTra
 		a.es.SetDirection(order.Buy)
 		a.es.SetBuyLimit(decimal.NewFromFloat(dw * totalValue / a.price))
 		a.es.AppendReasonf("buy to %.3f", target)
+		s.lastTrade[a.pair] = s.barIdx
 	}
 	return collect(assets), nil
 }
@@ -359,12 +395,17 @@ func (s *Strategy) SetCustomSettings(customSettings map[string]any) error {
 	return nil
 }
 
-// SetDefaults sets the strategy to the validated SMA straddle defaults.
+// SetDefaults sets the strategy to the OOS-validated regime-gated reversion
+// ensemble: equal-weighted RSI/SMA/EMA mean-reversion (3-day, z2.5) with the
+// cash gate, edge gate, a 1-day min-hold and the BTC-regime gate.
 func (s *Strategy) SetDefaults() {
 	s.bands = defaultBands
-	s.cashGate = false
-	s.edgeMult = 8
+	s.cashGate = true
+	s.edgeMult = 4
 	s.driftBand = 0.005
+	s.minHold = 1440
+	s.btcRegime = true
+	s.btcRegimePeriod = 1440
 	s.lazyInit()
 }
 
@@ -374,5 +415,6 @@ func (s *Strategy) lazyInit() {
 		s.bars = make(map[string]int)
 		s.st = make(map[string][]bandState)
 		s.prevTarget = make(map[string]float64)
+		s.lastTrade = make(map[string]int)
 	}
 }
