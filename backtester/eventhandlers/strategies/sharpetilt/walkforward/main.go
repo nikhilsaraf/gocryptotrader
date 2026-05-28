@@ -170,30 +170,6 @@ func main() {
 			apiCfg = "/tmp/api15_new.strat"
 		}
 	}
-	if arg == "longrun" {
-		// 21-asset universe (drop ARB/OP/ICP/AR — unavailable on Binance at 2021-01-01).
-		pairs = longrunPairs
-		// Sequentially fetch every chunk; per-pair skip inside fetchConfig is idempotent.
-		chunks := longrunFetchChunks
-		for _, c := range chunks {
-			apiCfg = c.cfg
-			dataStart = c.start
-			dataEnd = c.end
-			fmt.Fprintf(os.Stderr, "fetching %s [%s..%s]\n", c.cfg, c.start, c.end)
-			if ferr := fetchConfig(); ferr != nil {
-				fmt.Println("fetch", c.cfg, "failed:", ferr)
-				os.Exit(1)
-			}
-		}
-		dataStart, dataEnd = "2021-01-01", "2026-01-01"
-		full, lerr := loadCloses()
-		if lerr != nil {
-			fmt.Println("loadCloses:", lerr)
-			os.Exit(1)
-		}
-		runLongRun(full)
-		return
-	}
 	if oos {
 		if len(os.Args) > 2 {
 			oosLabel = os.Args[2]
@@ -221,6 +197,28 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("FETCH_DONE")
+		return
+	}
+	if arg == "longrun" {
+		// 21-asset universe (drop ARB/OP/ICP/AR — unavailable on Binance at 2021-01-01).
+		pairs = longrunPairs
+		// Direct Binance fetch with bounded concurrency — the engine path
+		// pacing-throttles 1m fetches too aggressively for a 5-year window.
+		fetchStart, _ := time.Parse("2006-01-02", "2021-01-01")
+		fetchEnd, _ := time.Parse("2006-01-02", "2026-01-01")
+		fmt.Fprintf(os.Stderr, "directFetch over %s..%s, %d pairs, concurrency %d\n",
+			fetchStart.Format("2006-01-02"), fetchEnd.Format("2006-01-02"), len(longrunPairs), fetchConcurrency)
+		if ferr := directFetchAll(longrunPairs, fetchStart, fetchEnd); ferr != nil {
+			fmt.Println("directFetch:", ferr)
+			os.Exit(1)
+		}
+		dataStart, dataEnd = "2021-01-01", "2026-01-01"
+		full, lerr := loadCloses()
+		if lerr != nil {
+			fmt.Println("loadCloses:", lerr)
+			os.Exit(1)
+		}
+		runLongRun(full)
 		return
 	}
 	if err := ensureData(); err != nil {

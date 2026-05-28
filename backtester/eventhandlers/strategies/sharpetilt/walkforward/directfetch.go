@@ -1,0 +1,240 @@
+// directfetch is a faster path than fetchConfig for the multi-year longrun
+// cache extension: it hits Binance's public klines endpoint in parallel
+// (bounded concurrency) and inserts straight into the shared sqlite cache,
+// per-pair gap-analyzed against what's already cached so nothing is re-fetched.
+// The engine-based path goes through gocryptotrader's exchange rate-limiter
+// which pacing-throttles 1m kline fetches well below Binance's IP-level cap.
+package main
+
+import (
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	dbcandle "github.com/thrasher-corp/gocryptotrader/database/repository/candle"
+	dbexchange "github.com/thrasher-corp/gocryptotrader/database/repository/exchange"
+)
+
+const (
+	binanceKlines    = "https://api.binance.com/api/v3/klines"
+	klineMaxLimit    = 1000
+	fetchConcurrency = 21 // one goroutine per pair; aggregate kept under Binance's 6000-weight/min IP cap by HTTP RTT
+	insertBatchSize  = 100_000
+)
+
+// binanceClient forces HTTP/1.1 so each concurrent fetcher gets its own TCP
+// connection (Binance's HTTP/2 server caps concurrent streams per connection,
+// bottlenecking multiplexed requests over a single TCP socket).
+var binanceClient = &http.Client{
+	Timeout: 30 * time.Second,
+	Transport: &http.Transport{
+		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{},
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 100,
+		MaxConnsPerHost:     100,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
+// directFetchAll fetches 1m candles for each base/USDT pair over [start, end)
+// from Binance directly. Per-pair gap analysis runs sequentially upfront;
+// HTTP fetches run with bounded concurrency; a single writer goroutine
+// drains a buffered queue of batched candle items into sqlite so concurrent
+// fetchers never block on each other's inserts (sqlite serializes writes).
+func directFetchAll(bases []string, start, end time.Time) error {
+	if _, err := dbexchange.UUIDByName(exchangeName); err != nil {
+		if ierr := dbexchange.Insert(dbexchange.Details{Name: exchangeName}); ierr != nil {
+			return fmt.Errorf("seed exchange: %w", ierr)
+		}
+	}
+	uid, err := dbexchange.UUIDByName(exchangeName)
+	if err != nil {
+		return err
+	}
+	type pairJob struct {
+		base   string
+		ranges []fetchRange
+	}
+	var jobs []pairJob
+	for _, b := range bases {
+		ranges := planMissingRanges(b, start, end)
+		if len(ranges) == 0 {
+			fmt.Fprintf(os.Stderr, "skip %sUSDT (already cached over the full range)\n", b)
+			continue
+		}
+		var total time.Duration
+		for _, r := range ranges {
+			total += r.end.Sub(r.start)
+		}
+		fmt.Fprintf(os.Stderr, "plan %sUSDT: %d range(s), ~%d candles\n", b, len(ranges), int(total.Minutes()))
+		jobs = append(jobs, pairJob{b, ranges})
+	}
+	fmt.Fprintf(os.Stderr, "fetching %d pairs (concurrency %d)...\n", len(jobs), fetchConcurrency)
+
+	// Single writer drains the queue serially so HTTP fetchers don't pile up
+	// on the sqlite write lock. Queue capacity = fetchConcurrency so each
+	// fetcher can park one batch and continue, providing backpressure if the
+	// writer falls behind.
+	writeQueue := make(chan *dbcandle.Item, fetchConcurrency)
+	writerDone := make(chan error, 1)
+	var writtenRows atomic.Int64
+	go func() {
+		for item := range writeQueue {
+			n := len(item.Candles)
+			if _, ierr := dbcandle.Insert(item); ierr != nil {
+				writerDone <- fmt.Errorf("%s%s insert: %w", item.Base, item.Quote, ierr)
+				// drain remaining items so fetchers don't block forever
+				for range writeQueue {
+				}
+				return
+			}
+			writtenRows.Add(int64(n))
+		}
+		writerDone <- nil
+	}()
+
+	sem := make(chan struct{}, fetchConcurrency)
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+	var done atomic.Int64
+	for _, j := range jobs {
+		j := j
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			for _, r := range j.ranges {
+				if ferr := fetchAndQueueRange(uid.String(), j.base, r.start, r.end, writeQueue); ferr != nil {
+					errOnce.Do(func() { firstErr = fmt.Errorf("%sUSDT: %w", j.base, ferr) })
+					return
+				}
+			}
+			n := done.Add(1)
+			fmt.Fprintf(os.Stderr, "[%d/%d] done %sUSDT (writer has %d rows)\n", n, len(jobs), j.base, writtenRows.Load())
+		}()
+	}
+	wg.Wait()
+	close(writeQueue)
+	if werr := <-writerDone; werr != nil && firstErr == nil {
+		firstErr = werr
+	}
+	return firstErr
+}
+
+type fetchRange struct{ start, end time.Time }
+
+// planMissingRanges queries the cache once per pair and returns the pre/post
+// slices that aren't yet covered. Called sequentially before fanning out HTTP.
+func planMissingRanges(base string, requestStart, requestEnd time.Time) []fetchRange {
+	cached, _ := dbcandle.Series(exchangeName, base, "USDT", dbIntervalS, "spot", requestStart, requestEnd)
+	if len(cached.Candles) == 0 {
+		return []fetchRange{{requestStart, requestEnd}}
+	}
+	cs := append([]dbcandle.Candle(nil), cached.Candles...)
+	sort.Slice(cs, func(i, j int) bool { return cs[i].Timestamp.Before(cs[j].Timestamp) })
+	cmin := cs[0].Timestamp
+	cmax := cs[len(cs)-1].Timestamp
+	var out []fetchRange
+	if requestStart.Before(cmin) {
+		out = append(out, fetchRange{requestStart, cmin})
+	}
+	if cmax.Before(requestEnd.Add(-time.Minute)) {
+		out = append(out, fetchRange{cmax.Add(time.Minute), requestEnd})
+	}
+	return out
+}
+
+// fetchAndQueueRange paginates Binance klines for [start, end) and hands off
+// batches of insertBatchSize candles to the writer queue. Each handoff
+// creates a fresh item so the writer owns its own slice and the fetcher's
+// scratch buffer can be reused without races. endTime is passed as end-1 ms
+// to keep the range half-open and avoid overlap with adjacent cached candles.
+func fetchAndQueueRange(exchangeID, base string, start, end time.Time, queue chan<- *dbcandle.Item) error {
+	mkItem := func() *dbcandle.Item {
+		return &dbcandle.Item{
+			ExchangeID: exchangeID, Base: base, Quote: "USDT",
+			Interval: dbIntervalS, Asset: "spot",
+		}
+	}
+	item := mkItem()
+	startMs := start.UnixMilli()
+	endMs := end.UnixMilli()
+	for startMs < endMs {
+		url := fmt.Sprintf("%s?symbol=%sUSDT&interval=1m&startTime=%d&endTime=%d&limit=%d",
+			binanceKlines, base, startMs, endMs-1, klineMaxLimit)
+		var rows [][]any
+		if err := binanceGet(url, &rows); err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for _, r := range rows {
+			ts := int64(r[0].(float64))
+			o, _ := strconv.ParseFloat(r[1].(string), 64)
+			h, _ := strconv.ParseFloat(r[2].(string), 64)
+			l, _ := strconv.ParseFloat(r[3].(string), 64)
+			c, _ := strconv.ParseFloat(r[4].(string), 64)
+			v, _ := strconv.ParseFloat(r[5].(string), 64)
+			item.Candles = append(item.Candles, dbcandle.Candle{
+				Timestamp: time.UnixMilli(ts).UTC(),
+				Open:      o, High: h, Low: l, Close: c, Volume: v,
+			})
+		}
+		if len(item.Candles) >= insertBatchSize {
+			queue <- item // writer takes ownership; fetcher allocs fresh
+			item = mkItem()
+		}
+		last := int64(rows[len(rows)-1][0].(float64))
+		startMs = last + 60_000
+	}
+	if len(item.Candles) > 0 {
+		queue <- item
+	}
+	return nil
+}
+
+// binanceGet performs a GET with exponential backoff on 429/418 responses
+// (rate limit / IP ban respectively); honors Retry-After if present.
+func binanceGet(url string, out any) error {
+	for attempt := 0; attempt < 6; attempt++ {
+		resp, err := binanceClient.Get(url)
+		if err != nil {
+			time.Sleep(time.Duration(attempt+1) * time.Second)
+			continue
+		}
+		if resp.StatusCode == 429 || resp.StatusCode == 418 {
+			ra := resp.Header.Get("Retry-After")
+			sec := 1 << attempt
+			if v, _ := strconv.Atoi(ra); v > 0 {
+				sec = v
+			}
+			resp.Body.Close()
+			fmt.Fprintf(os.Stderr, "rate-limited (HTTP %d), sleeping %ds\n", resp.StatusCode, sec)
+			time.Sleep(time.Duration(sec) * time.Second)
+			continue
+		}
+		if resp.StatusCode != 200 {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(body, out)
+	}
+	return fmt.Errorf("exhausted retries")
+}
