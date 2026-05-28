@@ -7,7 +7,9 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,10 +17,13 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/gofrs/uuid"
+	"github.com/thrasher-corp/gocryptotrader/database"
 	dbcandle "github.com/thrasher-corp/gocryptotrader/database/repository/candle"
 	dbexchange "github.com/thrasher-corp/gocryptotrader/database/repository/exchange"
 )
@@ -79,22 +84,47 @@ func directFetchAll(bases []string, start, end time.Time) error {
 	}
 	fmt.Fprintf(os.Stderr, "fetching %d pairs (concurrency %d)...\n", len(jobs), fetchConcurrency)
 
+	// Speed up sqlite writes: WAL mode allows concurrent reads while writing,
+	// NORMAL sync skips per-commit fsync (data survives process crashes but
+	// not OS crashes — fine for a re-runnable fetch), large cache reduces
+	// disk I/O. These persist for this process's connection only.
+	if _, perr := database.DB.SQL.Exec("PRAGMA journal_mode=WAL"); perr != nil {
+		fmt.Fprintf(os.Stderr, "warn: PRAGMA journal_mode=WAL failed: %v\n", perr)
+	}
+	if _, perr := database.DB.SQL.Exec("PRAGMA synchronous=NORMAL"); perr != nil {
+		fmt.Fprintf(os.Stderr, "warn: PRAGMA synchronous=NORMAL failed: %v\n", perr)
+	}
+	if _, perr := database.DB.SQL.Exec("PRAGMA cache_size=-200000"); perr != nil { // 200MB cache
+		fmt.Fprintf(os.Stderr, "warn: PRAGMA cache_size failed: %v\n", perr)
+	}
+	if _, perr := database.DB.SQL.Exec("PRAGMA temp_store=MEMORY"); perr != nil {
+		fmt.Fprintf(os.Stderr, "warn: PRAGMA temp_store failed: %v\n", perr)
+	}
+
 	// Single writer drains the queue serially so HTTP fetchers don't pile up
-	// on the sqlite write lock. Queue capacity = fetchConcurrency so each
-	// fetcher can park one batch and continue, providing backpressure if the
-	// writer falls behind.
-	writeQueue := make(chan *dbcandle.Item, fetchConcurrency)
+	// on the sqlite write lock. Queue capacity = 3x fetchConcurrency so each
+	// fetcher can park multiple batches and keep fetching, smoothing the
+	// burstiness of HTTP arrival vs serial insert.
+	writeQueue := make(chan *dbcandle.Item, fetchConcurrency*3)
 	writerDone := make(chan error, 1)
 	var writtenRows atomic.Int64
+	var insertCount atomic.Int64
 	go func() {
 		for item := range writeQueue {
 			n := len(item.Candles)
-			if _, ierr := dbcandle.Insert(item); ierr != nil {
+			t0 := time.Now()
+			if ierr := bulkInsertCandles(item); ierr != nil {
 				writerDone <- fmt.Errorf("%s%s insert: %w", item.Base, item.Quote, ierr)
 				// drain remaining items so fetchers don't block forever
 				for range writeQueue {
 				}
 				return
+			}
+			elapsed := time.Since(t0)
+			ic := insertCount.Add(1)
+			if ic%10 == 0 {
+				fmt.Fprintf(os.Stderr, "writer: %d inserts done, last %d rows in %s (queue=%d)\n",
+					ic, n, elapsed.Round(time.Millisecond), len(writeQueue))
 			}
 			writtenRows.Add(int64(n))
 		}
@@ -237,4 +267,92 @@ func binanceGet(url string, out any) error {
 		return json.Unmarshal(body, out)
 	}
 	return fmt.Errorf("exhausted retries")
+}
+
+// bulkInsertCandles replaces dbcandle.Insert (which serializes one INSERT per
+// candle via sqlboiler) with multi-VALUES INSERT statements (multiple rows
+// per Exec) inside a single transaction. Empirically ~30-100x faster for
+// large batches; necessary to keep up with 21 concurrent fetchers feeding
+// the writer queue. Multi-VALUES batch size is bounded by sqlite's default
+// 999-parameter limit (12 params/row → max 83 rows per statement).
+func bulkInsertCandles(item *dbcandle.Item) error {
+	if len(item.Candles) == 0 {
+		return nil
+	}
+	db := database.DB.SQL
+	if db == nil {
+		return fmt.Errorf("database not initialised")
+	}
+	const rowsPerStmt = 80 // 80*12 = 960 params, under sqlite's 999 default
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	intervalStr := strconv.FormatInt(item.Interval, 10)
+	base := strings.ToUpper(item.Base)
+	quote := strings.ToUpper(item.Quote)
+	asset := strings.ToLower(item.Asset)
+
+	// Build the multi-VALUES placeholder string once per statement size.
+	rowPlaceholder := "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+	fullPlaceholders := strings.Repeat(rowPlaceholder+",", rowsPerStmt-1) + rowPlaceholder
+	fullStmt := "INSERT OR IGNORE INTO candle (id, exchange_name_id, Base, Quote, Interval, Asset, Timestamp, Open, High, Low, Close, Volume) VALUES " + fullPlaceholders
+	fullPrep, err := tx.PrepareContext(ctx, fullStmt)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+
+	args := make([]any, 0, rowsPerStmt*12)
+	flush := func(prep *sql.Stmt, rows int) error {
+		if rows == 0 {
+			return nil
+		}
+		_, eerr := prep.ExecContext(ctx, args[:rows*12]...)
+		args = args[:0]
+		return eerr
+	}
+
+	rowsInBatch := 0
+	for i := range item.Candles {
+		c := &item.Candles[i]
+		u, uerr := uuid.NewV4()
+		if uerr != nil {
+			_ = fullPrep.Close()
+			_ = tx.Rollback()
+			return uerr
+		}
+		ts := c.Timestamp.UTC().Format(time.RFC3339)
+		args = append(args, u.String(), item.ExchangeID, base, quote, intervalStr, asset, ts, c.Open, c.High, c.Low, c.Close, c.Volume)
+		rowsInBatch++
+		if rowsInBatch == rowsPerStmt {
+			if eerr := flush(fullPrep, rowsInBatch); eerr != nil {
+				_ = fullPrep.Close()
+				_ = tx.Rollback()
+				return eerr
+			}
+			rowsInBatch = 0
+		}
+	}
+	_ = fullPrep.Close()
+	// Tail rows that don't fill a full batch — single-row inserts in a loop
+	// (small leftover, not perf-critical).
+	if rowsInBatch > 0 {
+		tailStmt, terr := tx.PrepareContext(ctx, "INSERT OR IGNORE INTO candle (id, exchange_name_id, Base, Quote, Interval, Asset, Timestamp, Open, High, Low, Close, Volume) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		if terr != nil {
+			_ = tx.Rollback()
+			return terr
+		}
+		for i := 0; i < rowsInBatch; i++ {
+			off := i * 12
+			if _, eerr := tailStmt.ExecContext(ctx, args[off:off+12]...); eerr != nil {
+				_ = tailStmt.Close()
+				_ = tx.Rollback()
+				return eerr
+			}
+		}
+		_ = tailStmt.Close()
+	}
+	return tx.Commit()
 }
