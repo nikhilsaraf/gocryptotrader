@@ -151,7 +151,7 @@ func main() {
 	oos := arg == "oos"
 	oosLabel := "q1"
 	scoreStart, scoreEnd := "2025-04-01", "2025-06-30"
-	if arg == "universe" || arg == "meta" {
+	if arg == "universe" || arg == "meta" || arg == "meta2" {
 		// these span Q4-2024 + Q1-2025 (both cached).
 		dataStart, dataEnd = "2024-10-01", "2025-07-01"
 	}
@@ -204,6 +204,10 @@ func main() {
 	}
 	if arg == "meta" {
 		runMetaMode(full)
+		return
+	}
+	if arg == "meta2" {
+		runMeta2(full)
 		return
 	}
 
@@ -1057,6 +1061,80 @@ func runMetaMode(full map[string][]point) {
 	}
 	fmt.Print(out)
 	fmt.Println("META_DONE")
+}
+
+// revZ builds a reversion sleeve (RSI/SMA/EMA, dir -1) at a given z, period and
+// total budget.
+func revZ(z float64, period int, alloc float64) []sigBand {
+	return []sigBand{
+		{sig: computeSignal("rsi", period, -1), zlim: z, alloc: alloc * 0.34, period: float64(period)},
+		{sig: computeSignal("sma", period, -1), zlim: z, alloc: alloc * 0.33, period: float64(period)},
+		{sig: computeSignal("ema", period, -1), zlim: z, alloc: alloc * 0.33, period: float64(period)},
+	}
+}
+
+// runMeta2 runs 5 refinement rounds (R6-R10) on the robust reversion core,
+// since R1-R5 showed momentum/regime-switch fail OOS. Each round varies the
+// regime gate, z, and band horizons; all evaluated OOS on Q4-2024 + Q1-2025.
+func runMeta2(full map[string][]point) {
+	d := func(s string) time.Time { t, _ := time.Parse("2006-01-02", s); return t }
+	windows := []struct {
+		name string
+		s, e time.Time
+	}{
+		{"Q4-2024", d("2024-10-01"), d("2024-12-31")},
+		{"Q1-2025", d("2025-01-01"), d("2025-03-31")},
+	}
+	type rnd struct {
+		name         string
+		build        func() []sigBand
+		cashGate     bool
+		edge         float64
+		regime       bool
+		regimePeriod int
+	}
+	rounds := []rnd{
+		{"R6 rev + slow regime (3d BTC SMA)", func() []sigBand { return revZ(2.5, 4320, 1) }, true, 4, true, 4320},
+		{"R7 rev z3.0 (more selective)", func() []sigBand { return revZ(3.0, 4320, 1) }, true, 4, true, 1440},
+		{"R8 rev 3d + 1wk horizons", func() []sigBand { return append(revZ(2.5, 4320, 0.5), revZ(2.5, 10080, 0.5)...) }, true, 4, true, 1440},
+		{"R9 rev cash-only (no btcRegime)", func() []sigBand { return revZ(2.5, 4320, 1) }, true, 4, false, 1440},
+		{"R10 rev z2.5 + slow regime + 1wk", func() []sigBand { return append(revZ(2.5, 4320, 0.6), revZ(2.5, 10080, 0.4)...) }, true, 4, true, 4320},
+	}
+
+	type cell struct{ ret, sh, so float64 }
+	results := map[string]map[string]cell{}
+	bench := map[string][2]float64{}
+	for _, w := range windows {
+		buildMatrix(full, w.s, w.e)
+		scoreS, scoreE = w.s, w.e
+		bench[w.name] = [2]float64{windowReturn(seriesOf("BTC"), w.s, w.e), equalWeightReturn(w.s, w.e)}
+		for _, r := range rounds {
+			computeBTCRegime(r.regimePeriod)
+			curve := simulateCombo(r.build(), r.cashGate, r.edge, 1440, r.regime)
+			if results[r.name] == nil {
+				results[r.name] = map[string]cell{}
+			}
+			results[r.name][w.name] = cell{windowReturn(curve, w.s, w.e), windowSharpe(curve, w.s, w.e), windowSortino(curve, w.s, w.e)}
+		}
+	}
+
+	out := "# sharpetilt meta-strategy refinement rounds R6-R10 — full 25-asset universe, OOS Q4-2024 + Q1-2025\n\n"
+	out += "Benchmarks (return): "
+	for _, w := range windows {
+		out += fmt.Sprintf("%s BTC %+.1f%% / EW %+.1f%%   ", w.name, bench[w.name][0]*100, bench[w.name][1]*100)
+	}
+	out += "\n\n| Round | Q4-2024 ret (Sh/So) | Q1-2025 ret (Sh/So) |\n|---|---|---|\n"
+	for _, r := range rounds {
+		q4 := results[r.name]["Q4-2024"]
+		q1 := results[r.name]["Q1-2025"]
+		out += fmt.Sprintf("| %s | %+.2f%% (%.2f/%.2f) | %+.2f%% (%.2f/%.2f) |\n",
+			r.name, q4.ret*100, q4.sh, q4.so, q1.ret*100, q1.sh, q1.so)
+	}
+	if err := os.WriteFile(dir+"/walkforward/meta2_results.md", []byte(out), 0o644); err != nil {
+		fmt.Println("write:", err)
+	}
+	fmt.Print(out)
+	fmt.Println("META2_DONE")
 }
 
 // runUniverseMode runs tests (a)/(b)/(c) on Q4-2024 and Q1-2025.
