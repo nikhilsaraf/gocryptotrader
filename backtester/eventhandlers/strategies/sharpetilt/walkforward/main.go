@@ -156,9 +156,43 @@ func main() {
 		dataStart, dataEnd = "2024-10-01", "2025-07-01"
 	}
 	if arg == "fetch" {
-		// fetch the extra universe tokens for Q4-2024 + Q1-2025.
-		dataStart, dataEnd = "2024-10-01", "2025-04-01"
-		apiCfg = "/tmp/api15_new.strat"
+		// fetch the extra universe tokens for Q4-2024 + Q1-2025 (or with an
+		// explicit cfg path arg, fetch whatever that cfg specifies).
+		if len(os.Args) >= 3 {
+			apiCfg = os.Args[2]
+			if cfg, cerr := config.ReadStrategyConfigFromFile(apiCfg); cerr == nil {
+				// Date-only form for the skip-check key (dates are midnight UTC by convention).
+				dataStart = cfg.DataSettings.APIData.StartDate.UTC().Format("2006-01-02")
+				dataEnd = cfg.DataSettings.APIData.EndDate.UTC().Format("2006-01-02")
+			}
+		} else {
+			dataStart, dataEnd = "2024-10-01", "2025-04-01"
+			apiCfg = "/tmp/api15_new.strat"
+		}
+	}
+	if arg == "longrun" {
+		// 21-asset universe (drop ARB/OP/ICP/AR — unavailable on Binance at 2021-01-01).
+		pairs = longrunPairs
+		// Sequentially fetch every chunk; per-pair skip inside fetchConfig is idempotent.
+		chunks := longrunFetchChunks
+		for _, c := range chunks {
+			apiCfg = c.cfg
+			dataStart = c.start
+			dataEnd = c.end
+			fmt.Fprintf(os.Stderr, "fetching %s [%s..%s]\n", c.cfg, c.start, c.end)
+			if ferr := fetchConfig(); ferr != nil {
+				fmt.Println("fetch", c.cfg, "failed:", ferr)
+				os.Exit(1)
+			}
+		}
+		dataStart, dataEnd = "2021-01-01", "2026-01-01"
+		full, lerr := loadCloses()
+		if lerr != nil {
+			fmt.Println("loadCloses:", lerr)
+			os.Exit(1)
+		}
+		runLongRun(full)
+		return
 	}
 	if oos {
 		if len(os.Args) > 2 {
