@@ -100,6 +100,13 @@ func directFetchAll(bases []string, start, end time.Time) error {
 	if _, perr := database.DB.SQL.Exec("PRAGMA temp_store=MEMORY"); perr != nil {
 		fmt.Fprintf(os.Stderr, "warn: PRAGMA temp_store failed: %v\n", perr)
 	}
+	// Bound WAL growth: without periodic checkpoints WAL hits multi-GB and
+	// each new insert pays an O(WAL) overhead, slowing writer monotonically.
+	// 10000 pages ~= 40MB triggers an auto-checkpoint per insert (cheap when
+	// the WAL is small) so the WAL stays bounded.
+	if _, perr := database.DB.SQL.Exec("PRAGMA wal_autocheckpoint=10000"); perr != nil {
+		fmt.Fprintf(os.Stderr, "warn: PRAGMA wal_autocheckpoint failed: %v\n", perr)
+	}
 
 	// Single writer drains the queue serially so HTTP fetchers don't pile up
 	// on the sqlite write lock. Queue capacity = 3x fetchConcurrency so each
@@ -127,6 +134,17 @@ func directFetchAll(bases []string, start, end time.Time) error {
 					ic, n, elapsed.Round(time.Millisecond), len(writeQueue))
 			}
 			writtenRows.Add(int64(n))
+			// Periodic TRUNCATE checkpoint resets WAL to zero size, keeping
+			// subsequent inserts fast (vs the monotonic slowdown we hit when
+			// WAL grew to multi-GB without checkpointing).
+			if ic%25 == 0 {
+				cpStart := time.Now()
+				if _, perr := database.DB.SQL.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); perr != nil {
+					fmt.Fprintf(os.Stderr, "warn: wal_checkpoint failed: %v\n", perr)
+				} else {
+					fmt.Fprintf(os.Stderr, "writer: checkpoint after %d inserts (%s)\n", ic, time.Since(cpStart).Round(time.Millisecond))
+				}
+			}
 		}
 		writerDone <- nil
 	}()
@@ -163,8 +181,10 @@ func directFetchAll(bases []string, start, end time.Time) error {
 
 type fetchRange struct{ start, end time.Time }
 
-// planMissingRanges queries the cache once per pair and returns the pre/post
-// slices that aren't yet covered. Called sequentially before fanning out HTTP.
+// planMissingRanges queries the cache once per pair and returns slices that
+// aren't yet covered, INCLUDING interior gaps (so a previously-killed run that
+// inserted partial pre-window data doesn't get incorrectly skipped). Any gap
+// between consecutive cached candles wider than 2 minutes triggers a refetch.
 func planMissingRanges(base string, requestStart, requestEnd time.Time) []fetchRange {
 	cached, _ := dbcandle.Series(exchangeName, base, "USDT", dbIntervalS, "spot", requestStart, requestEnd)
 	if len(cached.Candles) == 0 {
@@ -172,14 +192,22 @@ func planMissingRanges(base string, requestStart, requestEnd time.Time) []fetchR
 	}
 	cs := append([]dbcandle.Candle(nil), cached.Candles...)
 	sort.Slice(cs, func(i, j int) bool { return cs[i].Timestamp.Before(cs[j].Timestamp) })
-	cmin := cs[0].Timestamp
-	cmax := cs[len(cs)-1].Timestamp
 	var out []fetchRange
-	if requestStart.Before(cmin) {
-		out = append(out, fetchRange{requestStart, cmin})
+	// pre-window slice
+	if requestStart.Before(cs[0].Timestamp) {
+		out = append(out, fetchRange{requestStart, cs[0].Timestamp})
 	}
-	if cmax.Before(requestEnd.Add(-time.Minute)) {
-		out = append(out, fetchRange{cmax.Add(time.Minute), requestEnd})
+	// interior gaps: any minute-boundary gap > 2 minutes is a missing slice
+	for i := 1; i < len(cs); i++ {
+		gap := cs[i].Timestamp.Sub(cs[i-1].Timestamp)
+		if gap > 2*time.Minute {
+			out = append(out, fetchRange{cs[i-1].Timestamp.Add(time.Minute), cs[i].Timestamp})
+		}
+	}
+	// post-window slice
+	last := cs[len(cs)-1].Timestamp
+	if last.Before(requestEnd.Add(-time.Minute)) {
+		out = append(out, fetchRange{last.Add(time.Minute), requestEnd})
 	}
 	return out
 }
